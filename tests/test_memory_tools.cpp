@@ -1,4 +1,7 @@
+#include "knowledge/library04k.hpp"
+#include "knowledge/popup_templates.hpp"
 #include "memory/jarvis_memory.hpp"
+#include "popup/popup_manager.hpp"
 #include "tools/connectivity.hpp"
 #include "tools/doc_reader.hpp"
 #include "tools/mini_json.hpp"
@@ -167,7 +170,7 @@ void test_delete_shield_and_permissions(const fs::path& ws, const fs::path& data
     };
     tools::ToolRuntime rt(cfg);
 
-    check(tools::ToolRuntime::tool_names().size() == 19, "exactly 19 tools registered");
+    check(tools::ToolRuntime::tool_names().size() == 24, "exactly 24 tools registered");
 
     // Hard DeleteShield checks.
     const std::vector<std::string> bad_cmds = {
@@ -542,6 +545,89 @@ void test_tool_call_parser() {
     check(errs.size() == 1, "parse_tool_calls reports malformed block");
 }
 
+void test_knowledge_and_popup_tools(const fs::path& ws, const fs::path& data_dir) {
+    memory::JarvisMemory mem(data_dir.string());
+    tools::ConnectivityMonitor net(false, std::chrono::seconds(60));
+    knowledge::Library04K kb;
+    const bool kb_loaded = kb.discover_and_load(".", data_dir.string());
+    knowledge::PopupTemplateEngine tpl;
+    popup::PopupManager popups;
+
+    std::vector<popup::PopupEvent> events;
+    popups.set_test_sink([&](const popup::PopupEvent& ev) { events.push_back(ev); });
+
+    tools::ToolRuntimeConfig cfg;
+    cfg.workspace_root = ws.string();
+    cfg.data_dir = data_dir.string();
+    cfg.memory = &mem;
+    cfg.connectivity = &net;
+    cfg.knowledge = &kb;
+    cfg.popup_templates = &tpl;
+    cfg.popups = &popups;
+    tools::ToolRuntime rt(cfg);
+
+    if (kb_loaded) {
+        json::Value sargs = json::Value::make_object();
+        sargs["query"] = "inverted index compression";
+        sargs["top_k"] = 3;
+        const auto sr = rt.execute("knowledge_search", sargs);
+        check(sr.ok && sr.data["hits"].as_array().size() >= 1,
+              "knowledge_search returns ranked results from library04Kn0wledge");
+        const std::string first_id = sr.data["hits"][0].get_string("id");
+        json::Value rargs = json::Value::make_object();
+        rargs["id"] = first_id;
+        rargs["max_bytes"] = 4096;
+        const auto rr = rt.execute("knowledge_read", rargs);
+        check(rr.ok && !rr.output.empty(), "knowledge_read decompresses document from .ykb");
+    }
+
+    // Open an ephemeral HTML popup for highlighting capital letters
+    {
+        json::Value pargs = json::Value::make_object();
+        pargs["prompt"] = "write and open a small quick tool for highlighting capital letters in a text";
+        const auto pr = rt.execute("popup_open", pargs);
+        check(pr.ok, "popup_open succeeded for capital letters highlighter");
+        check(!events.empty() && events.back().type == popup::FrameType::LOAD_HTML,
+              "popup_open emitted LOAD_HTML frame");
+        check(events.back().payload.find("Content-Security-Policy") != std::string::npos,
+              "popup_open hardened HTML with strict offline CSP");
+        check(popups.open_count() == 1, "popup stays open until closed");
+
+        // Verify zero standalone .html files were created on disk!
+        bool found_html_on_disk = false;
+        for (const auto& dir : {ws, data_dir}) {
+            std::error_code ec;
+            for (const auto& ent : fs::recursive_directory_iterator(dir, ec)) {
+                if (ent.is_regular_file(ec) && ent.path().extension() == ".html") {
+                    found_html_on_disk = true;
+                }
+            }
+        }
+        check(!found_html_on_disk, "ephemeral popup created zero standalone .html files on disk");
+
+        // Verify JarvisMemory retained full HTML code & metadata
+        const auto hist = mem.get_recent_popups(5);
+        check(!hist.empty() && hist[0].html_code.size() > 200 && hist[0].saved_path.empty(),
+              "JarvisMemory retained ephemeral popup HTML code with empty saved_path");
+
+        // Live-patch popup via popup_update without closing it
+        json::Value uargs = json::Value::make_object();
+        uargs["tweak"] = "switch to dark mode and increase font size";
+        const auto ur = rt.execute("popup_update", uargs);
+        check(ur.ok && events.size() >= 2 && events.back().type == popup::FrameType::EVAL_JS,
+              "popup_update live-patched open popup via EVAL_JS");
+
+        // popup_list reports open popup and memory history
+        const auto lr = rt.execute("popup_list", json::Value::make_object());
+        check(lr.ok && lr.data["open"].as_array().size() == 1 && lr.data["history"].as_array().size() >= 1,
+              "popup_list returns open popups and history");
+
+        // Close popup and confirm it is gone
+        check(popups.close_popup(popups.latest_open_id()), "close_popup removes active popup");
+        check(popups.open_count() == 0, "closed popup is gone");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -551,14 +637,19 @@ int main() {
     const fs::path ws_dir = base / "ws";
     const fs::path rt_data = base / "rt_data";
     const fs::path docs_dir = base / "docs";
+    const fs::path kb_ws = base / "kb_ws";
+    const fs::path kb_data = base / "kb_data";
     fs::create_directories(ws_dir);
     fs::create_directories(docs_dir);
+    fs::create_directories(kb_ws);
+    fs::create_directories(kb_data);
 
     test_mini_json();
     test_jarvis_memory_persistence(mem_dir);
     test_delete_shield_and_permissions(ws_dir, rt_data);
     test_doc_reader(docs_dir);
     test_tool_call_parser();
+    test_knowledge_and_popup_tools(kb_ws, kb_data);
     test_connectivity_raii();
 
     // Note: intentionally not deleting test temp files from C++ runtime code.

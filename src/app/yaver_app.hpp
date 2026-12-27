@@ -1,36 +1,48 @@
 #pragma once
 
+#include "knowledge/bg_ml_supervisor.hpp"
+#include "knowledge/knowledge_ml.hpp"
+#include "knowledge/library04k.hpp"
+#include "knowledge/popup_templates.hpp"
 #include "memory/jarvis_memory.hpp"
+#include "model/compute_pool.hpp"
 #include "model/engine.hpp"
+#include "popup/popup_manager.hpp"
 #include "tools/connectivity.hpp"
 #include "tools/tool_runtime.hpp"
 #include "tts/robotic_tts.hpp"
 #include "tui/tui.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace yaver::app {
 
 struct AppOptions {
-    std::string model_path;      // --model <path>
-    std::string loras_dir;       // --loras <dir>
-    std::string data_dir;        // --data-dir <dir> (default ~/.local/share/yaver)
-    std::string workspace_root;  // defaults to current working directory
-    std::string prompt;          // --prompt "<text>" (non-interactive single turn)
-    int num_threads = 6;         // --threads <N> (clamped 1..6)
-    bool no_voice = false;       // --no-voice
-    bool disable_audio = false;  // disable pw-cat/aplay subprocess output (tests)
-    bool check_self = false;     // --check-self
-    bool show_help = false;      // --help
+    std::string model_path;               // --model <path>
+    std::string loras_dir;                // --loras <dir>
+    std::string data_dir;                 // --data-dir <dir> (default ~/.local/share/yaver)
+    std::string kb_path;                  // --kb <path> (library04Kn0wledge.ykb)
+    std::string workspace_root;           // defaults to current working directory
+    std::string prompt;                   // --prompt "<text>" (non-interactive single turn)
+    int num_threads = 6;                  // --threads <N> (clamped 1..6)
+    CpuMode cpu_mode = CpuMode::BALANCED; // --cpu-mode <eco|balanced|turbo>
+    bool no_voice = false;                // --no-voice
+    bool disable_audio = false;           // disable pw-cat/aplay subprocess output (tests)
+    bool check_self = false;              // --check-self
+    bool show_help = false;               // --help
 };
 
 // Single Continuous Entity ("Jarvis") application orchestrator wiring:
 //   YaverModelEngine + DynamicMLManager + DynamicLoraBank + JarvisMemory +
+//   Library04K + KnowledgeRerankerMLP + BackgroundMLSupervisor + PopupManager +
 //   ConnectivityMonitor + ToolRuntime + RoboticTTS + YaverTui.
 // By design, there is NO "new session" or "switch session" command or mode.
 class YaverApp {
@@ -46,8 +58,9 @@ public:
     YaverApp(const YaverApp&) = delete;
     YaverApp& operator=(const YaverApp&) = delete;
 
-    // Initializes memory, bandit state, connectivity monitor, model discovery/load,
-    // ToolRuntime, TTS, TUI history restoration, and POSIX signal handlers.
+    // Initializes memory, knowledge, background ML, popups, bandit state,
+    // connectivity monitor, model discovery/load, ToolRuntime, TTS, TUI history
+    // restoration, and POSIX signal handlers.
     bool init(std::string* err = nullptr);
 
     // Executes CLI mode (--help / --check-self / --prompt / interactive TUI).
@@ -57,21 +70,39 @@ public:
     // Safe to call directly in headless end-to-end tests.
     std::string process_input(std::string_view input);
 
-    // Idempotent shutdown: stops TTS, persists bandit state, checkpoints JarvisMemory,
+    // Non-blocking live follow-up steering while a turn is actively running.
+    // Persists to JarvisMemory, displays a LIVE_MERGE card, and triggers KV-preserving pivot.
+    void submit_live_followup(std::string_view text);
+
+    // Idempotent shutdown: signals stop, joins turn thread, stops background ML,
+    // persists reranker/bg_ml/bandit state, closes popups, checkpoints JarvisMemory,
     // stops ConnectivityMonitor, stops TUI, and restores prior signal handlers.
     void shutdown();
 
     bool is_initialized() const noexcept { return initialized_; }
     bool is_interactive() const noexcept { return interactive_; }
-    bool quit_requested() const noexcept { return quit_requested_; }
-    int force_loop_depth() const noexcept { return force_loop_depth_; }
+    bool quit_requested() const noexcept { return quit_requested_.load(std::memory_order_acquire); }
+    bool is_busy() const noexcept { return busy_.load(std::memory_order_acquire); }
+    int force_loop_depth() const noexcept { return force_loop_depth_.load(std::memory_order_acquire); }
     const std::string& resolved_model_path() const noexcept { return resolved_model_path_; }
     const std::string& resolved_loras_dir() const noexcept { return resolved_loras_dir_; }
+    const std::string& resolved_popup_helper() const noexcept { return resolved_popup_helper_; }
+
+    CpuMode cpu_mode() const noexcept { return cpu_mode_.load(std::memory_order_acquire); }
+    void set_cpu_mode(CpuMode mode) noexcept;
 
     memory::JarvisMemory* memory() noexcept { return memory_.get(); }
     const memory::JarvisMemory* memory() const noexcept { return memory_.get(); }
     YaverModelEngine& engine() noexcept { return engine_; }
     const YaverModelEngine& engine() const noexcept { return engine_; }
+    knowledge::Library04K& knowledge() noexcept { return kb_; }
+    const knowledge::Library04K& knowledge() const noexcept { return kb_; }
+    knowledge::BackgroundMLSupervisor& bg_ml() noexcept { return bg_ml_; }
+    const knowledge::BackgroundMLSupervisor& bg_ml() const noexcept { return bg_ml_; }
+    knowledge::PopupTemplateEngine& popup_templates() noexcept { return popup_templates_; }
+    const knowledge::PopupTemplateEngine& popup_templates() const noexcept { return popup_templates_; }
+    popup::PopupManager& popups() noexcept { return popups_; }
+    const popup::PopupManager& popups() const noexcept { return popups_; }
     tools::ToolRuntime* tools() noexcept { return tools_.get(); }
     const tools::ToolRuntime* tools() const noexcept { return tools_.get(); }
     tts::RoboticTTS& tts() noexcept { return tts_; }
@@ -92,6 +123,9 @@ private:
     std::string cmd_help() const;
     std::string cmd_voice(std::string_view arg);
     std::string cmd_loop(std::string_view arg);
+    std::string cmd_cpu(std::string_view arg);
+    std::string cmd_kb(std::string_view arg);
+    std::string cmd_popup(std::string_view arg);
     std::string cmd_lora(std::string_view arg);
     std::string cmd_ml(std::string_view arg);
     std::string cmd_docs(std::string_view arg);
@@ -102,35 +136,77 @@ private:
     std::string cmd_status() const;
 
     std::string run_agent_turn(std::string_view user_text);
+    std::string drain_live_followups();
+    void maybe_open_assisted_popup(std::string_view active_user_text,
+                                   std::string_view assistant_output,
+                                   bool wants_file_save);
     std::string build_system_prompt(std::string_view user_text) const;
     bool handle_permission_request(const tools::PermissionRequest& req);
     void refresh_telemetry(tui::MascotState mascot_state, std::string_view status_note = "");
+    void capture_engine_telemetry();
     void restore_history_to_tui();
+    void refresh_sandbox_counts_cache();
     void update_sandbox_counts(uint32_t& sandbox_files, uint32_t& bridged_files) const;
     void save_bandit_state() const;
+    void save_knowledge_ml_state() const;
 
     void install_signal_handlers();
     void restore_signal_handlers();
 
     AppOptions opts_;
-    bool initialized_ = false;
-    bool shutdown_done_ = false;
-    bool interactive_ = false;
-    bool quit_requested_ = false;
-    bool busy_ = false;
+    std::atomic<bool> initialized_{false};
+    std::atomic<bool> shutdown_done_{false};
+    std::atomic<bool> interactive_{false};
+    std::atomic<bool> quit_requested_{false};
+    std::atomic<bool> busy_{false};
     std::atomic<bool> interrupted_{false};
+    std::atomic<CpuMode> cpu_mode_{CpuMode::BALANCED};
 
     std::string resolved_model_path_;
     std::string resolved_loras_dir_;
-    int force_loop_depth_ = 0; // 0 = auto, 1 = L1, 2 = L2
+    std::string resolved_popup_helper_;
+    std::atomic<int> force_loop_depth_{0}; // 0 = auto, 1 = L1, 2 = L2
     bool last_tool_ok_ = true;
     int error_streak_ = 0;
-    tui::MascotState sticky_mascot_ = tui::MascotState::IDLE;
-    int sticky_mascot_ticks_ = 0;
-    std::deque<std::string> pending_inputs_;
+    std::atomic<tui::MascotState> sticky_mascot_{tui::MascotState::IDLE};
+    std::atomic<int> sticky_mascot_ticks_{0};
+
+    // Cached sandbox/bridge counts (primed at startup, refreshed only on mutating/sandbox/bridge tools)
+    std::atomic<uint32_t> sandbox_files_{0};
+    std::atomic<uint32_t> bridged_files_{0};
+
+    // Cached scalar engine telemetry (lock-free read from TUI thread while turn_thread_ runs)
+    std::atomic<double> cached_tok_per_sec_{0.0};
+    std::atomic<int> cached_active_loop_depth_{1};
+    std::atomic<uint32_t> cached_kv_used_{0};
+    std::atomic<uint32_t> cached_kv_cap_{4096};
+    std::atomic<uint32_t> cached_kv_sinks_{64};
+    std::atomic<float> cached_eff_temp_{0.65f};
+    std::atomic<float> cached_eff_top_p_{0.90f};
+    std::atomic<float> cached_chaos_score_{0.0f};
+    std::array<std::atomic<bool>, 6> cached_ml_active_{};
+
+    // Dedicated background turn worker + LiveSteeringChannel
+    std::thread::id ui_thread_id_{};
+    std::thread turn_thread_;
+    std::mutex live_mu_;
+    std::deque<std::string> live_followups_;
+    std::atomic<bool> has_live_followup_{false};
+
+    // Thread-safe Permission Modal bridge (turn_thread_ waits, main TUI thread decides)
+    std::mutex perm_mu_;
+    std::condition_variable perm_cv_;
+    bool perm_pending_ = false;
+    bool perm_decided_ = false;
+    bool perm_allowed_ = false;
 
     std::unique_ptr<memory::JarvisMemory> memory_;
     YaverModelEngine engine_;
+    knowledge::Library04K kb_;
+    knowledge::KnowledgeRerankerMLP kb_reranker_;
+    knowledge::PopupTemplateEngine popup_templates_;
+    knowledge::BackgroundMLSupervisor bg_ml_;
+    popup::PopupManager popups_;
     tools::ConnectivityMonitor connectivity_;
     std::unique_ptr<tools::ToolRuntime> tools_;
     tts::RoboticTTS tts_;

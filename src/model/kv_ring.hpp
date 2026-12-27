@@ -87,6 +87,8 @@ public:
     // Compact metadata snapshot/restore for single-entity continuity
     KvRingSnapshot snapshot_metadata() const;
     bool restore_metadata(const KvRingSnapshot& snap);
+    bool rollback_to(const KvRingSnapshot& snap);
+    void sync_slot_from_zero(uint32_t layer, uint32_t dst_slot);
     bool save_metadata(const std::string& path) const;
     bool load_metadata(const std::string& path);
 

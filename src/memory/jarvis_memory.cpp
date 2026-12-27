@@ -279,6 +279,18 @@ bool JarvisMemory::init_schema() {
             k TEXT PRIMARY KEY,
             v TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS popup_history (
+            id INTEGER PRIMARY KEY,
+            ts INTEGER,
+            title TEXT,
+            template_id TEXT,
+            prompt TEXT,
+            html_code TEXT,
+            saved_path TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_popup_history_ts ON popup_history(ts);
     )SQL";
 
     if (!exec_sql(db_, kSchemaSql, &last_error_)) {
@@ -484,17 +496,29 @@ bool JarvisMemory::set_state(std::string_view key, std::string_view value) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!db_) return false;
     const bool ok = set_state_locked(key, value);
-    if (ok) (void)checkpoint_locked();
+    if (ok) {
+        if (key == "lifetime_turns") {
+            try {
+                cached_lifetime_turns_.store(std::stoll(std::string(value)), std::memory_order_relaxed);
+            } catch (...) {}
+        }
+        (void)checkpoint_locked();
+    }
     return ok;
 }
 
 int64_t JarvisMemory::lifetime_turns() const {
+    const int64_t cached = cached_lifetime_turns_.load(std::memory_order_relaxed);
+    if (cached >= 0) return cached;
     const std::string s = get_state("lifetime_turns", "0");
+    int64_t val = 0;
     try {
-        return std::stoll(s);
+        val = std::stoll(s);
     } catch (...) {
-        return 0;
+        val = 0;
     }
+    cached_lifetime_turns_.store(val, std::memory_order_relaxed);
+    return val;
 }
 
 int64_t JarvisMemory::last_active_ts() const {
@@ -529,6 +553,91 @@ bool JarvisMemory::set_kv_cursor(uint64_t cursor) {
 
 std::string JarvisMemory::bandit_state_path() const {
     return get_state("bandit_state_path", (fs::path(data_dir_) / "bandit_state.json").string());
+}
+
+std::string JarvisMemory::bg_ml_state_path() const {
+    return (fs::path(data_dir_) / "bg_ml_state.json").string();
+}
+
+std::string JarvisMemory::reranker_state_path() const {
+    return (fs::path(data_dir_) / "knowledge_reranker.json").string();
+}
+
+int64_t JarvisMemory::record_popup_history(std::string_view title,
+                                           std::string_view template_id,
+                                           std::string_view prompt,
+                                           std::string_view html_code,
+                                           std::string_view saved_path) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_) return -1;
+    const int64_t now_ts = util::unix_now_sec();
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db_,
+            "INSERT INTO popup_history(ts, title, template_id, prompt, html_code, saved_path) "
+            "VALUES(?1, ?2, ?3, ?4, ?5, ?6);",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        last_error_ = sqlite3_errmsg(db_);
+        return -1;
+    }
+    StmtGuard stmt(raw);
+    sqlite3_bind_int64(stmt, 1, now_ts);
+    sqlite3_bind_text(stmt, 2, title.data(), static_cast<int>(title.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, template_id.data(), static_cast<int>(template_id.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, prompt.data(), static_cast<int>(prompt.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, html_code.data(), static_cast<int>(html_code.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, saved_path.data(), static_cast<int>(saved_path.size()), SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        last_error_ = sqlite3_errmsg(db_);
+        return -1;
+    }
+    const int64_t id = sqlite3_last_insert_rowid(db_);
+    // Record compact searchable fact so recall remembers recent ephemeral tools too
+    const std::string fkey = "popup:" + std::to_string(id);
+    std::string fval = std::string(title);
+    if (!template_id.empty()) {
+        fval += " [tpl:" + std::string(template_id) + "]";
+    }
+    fval += saved_path.empty() ? " (ephemeral popup, not saved on disk)" : (" (saved: " + std::string(saved_path) + ")");
+    if (!prompt.empty()) {
+        fval += " — " + sanitize_single_line(prompt, 140);
+    }
+    (void)save_fact_locked(fkey, fval, "popup", 0.92, {}, now_ts);
+    (void)checkpoint_locked();
+    return id;
+}
+
+std::vector<PopupRecord> JarvisMemory::get_recent_popups(size_t limit) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<PopupRecord> out;
+    if (!db_ || limit == 0) return out;
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(
+            db_,
+            "SELECT id, ts, title, template_id, prompt, html_code, saved_path "
+            "FROM popup_history ORDER BY id DESC LIMIT ?1;",
+            -1, &raw, nullptr) != SQLITE_OK) {
+        return out;
+    }
+    StmtGuard stmt(raw);
+    sqlite3_bind_int64(stmt, 1, static_cast<int64_t>(limit));
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        PopupRecord r;
+        r.id = sqlite3_column_int64(stmt, 0);
+        r.ts = sqlite3_column_int64(stmt, 1);
+        auto col_str = [&](int c) -> std::string {
+            const unsigned char* t = sqlite3_column_text(stmt, c);
+            const int n = sqlite3_column_bytes(stmt, c);
+            return (t && n > 0) ? std::string(reinterpret_cast<const char*>(t), static_cast<size_t>(n)) : "";
+        };
+        r.title = col_str(2);
+        r.template_id = col_str(3);
+        r.prompt = col_str(4);
+        r.html_code = col_str(5);
+        r.saved_path = col_str(6);
+        out.push_back(std::move(r));
+    }
+    return out;
 }
 
 bool JarvisMemory::save_fact_locked(std::string_view key,
@@ -707,6 +816,7 @@ int64_t JarvisMemory::record_turn_and_persist(const TurnRecord& turn) {
         (void)exec_sql(db_, "ROLLBACK;");
         return -1;
     }
+    cached_lifetime_turns_.store(count, std::memory_order_relaxed);
 
     if (ascii_lower(turn.role) == "user") {
         extract_and_save_facts_locked(turn.content, now_ts);
@@ -1070,7 +1180,16 @@ std::vector<std::string> JarvisMemory::doc_list() const {
         const std::string fn = ent.path().filename().string();
         if (is_valid_doc_name(fn)) names.insert(fn);
     }
+    cached_doc_count_.store(static_cast<uint32_t>(names.size()), std::memory_order_relaxed);
+    cached_doc_count_valid_.store(true, std::memory_order_relaxed);
     return std::vector<std::string>(names.begin(), names.end());
+}
+
+uint32_t JarvisMemory::doc_count_fast() const noexcept {
+    if (cached_doc_count_valid_.load(std::memory_order_relaxed)) {
+        return cached_doc_count_.load(std::memory_order_relaxed);
+    }
+    return static_cast<uint32_t>(doc_list().size());
 }
 
 bool JarvisMemory::doc_read_locked(std::string_view name, std::string& out_content, std::string* err) const {
@@ -1121,7 +1240,9 @@ bool JarvisMemory::doc_append(std::string_view name, std::string_view text, std:
     if (!cur.empty() && cur.back() != '\n') {
         cur.push_back('\n');
     }
-    return util::atomic_write_file(p, cur, err, 0644);
+    const bool ok = util::atomic_write_file(p, cur, err, 0644);
+    if (ok) cached_doc_count_valid_.store(false, std::memory_order_relaxed);
+    return ok;
 }
 
 } // namespace yaver::memory

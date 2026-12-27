@@ -3,8 +3,11 @@
 #include "tui/mascot.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +44,11 @@ struct TuiTelemetry {
     uint32_t sandbox_files = 0;
     uint32_t bridged_files = 0;
     uint32_t living_docs = 0;
+    uint32_t kb_docs = 0;
+    uint32_t open_popups = 0;
+    uint64_t bg_ml_ticks = 0;
+    bool busy_streaming = false;
+    std::string cpu_mode = "balanced";
 
     MascotState mascot_state = MascotState::IDLE;
     std::string status_note;
@@ -54,6 +62,7 @@ enum class MessageRole : uint8_t {
     TOOL_RESPONSE = 4,
     SYSTEM = 5,
     DELETE_SHIELD = 6,
+    LIVE_MERGE = 7,
 };
 
 struct ChatMessage {
@@ -74,6 +83,7 @@ struct PermissionRequest {
 
 struct TuiCallbacks {
     std::function<void(const std::string& text)> on_submit;
+    std::function<void(const std::string& draft)> on_input_change;
     std::function<void(bool allowed)> on_permission_decision;
     std::function<void()> on_interrupt;
     std::function<void()> on_quit;
@@ -96,16 +106,20 @@ public:
     void stop();
     bool is_running() const noexcept { return active_; }
 
-    // Non-blocking poll of stdin & resize signal; renders frame if dirty or animating
+    // Non-blocking / event-driven poll of stdin + eventfd wakeup & resize signal;
+    // renders frame ONLY when dirty or mascot animation cadence advances.
     // Returns false when quit requested (e.g. Ctrl+Q or callback sets stop).
-    bool poll_once(int timeout_ms = 60);
+    bool poll_once(int timeout_ms = 250);
+
+    // Wakes a sleeping poll_once() immediately from any background thread (O(1), signal-safe).
+    void wake() noexcept;
 
     // Force immediate differential flush to stdout if active
     void render_now();
 
-    // State mutators
+    // Thread-safe state mutators (may be called from turn worker / popup / ML threads)
     void set_telemetry(const TuiTelemetry& t);
-    const TuiTelemetry& telemetry() const noexcept { return telemetry_; }
+    TuiTelemetry telemetry() const;
 
     void add_message(ChatMessage msg);
     void append_to_last_assistant(std::string_view delta);
@@ -114,7 +128,7 @@ public:
 
     void set_permission_request(const PermissionRequest& req);
     void clear_permission_request();
-    const PermissionRequest& permission_request() const noexcept { return permission_; }
+    PermissionRequest permission_request() const;
 
     void set_hud_visible(bool visible) noexcept { hud_visible_ = visible; }
     bool hud_visible() const noexcept { return hud_visible_; }
@@ -155,18 +169,33 @@ private:
     void history_next();
     void autocomplete_slash();
 
-    std::vector<std::string> build_header(int cols) const;
-    std::vector<std::string> build_hud_rail(int inner_h) const;
-    std::vector<std::string> build_chat_lines(int width) const;
-    std::vector<std::string> build_composer(int cols) const;
-    void overlay_permission_modal(std::vector<std::string>& frame, int cols, int rows) const;
+    std::vector<std::string> build_header(int cols, const TuiTelemetry& tel) const;
+    std::vector<std::string> build_hud_rail(int inner_h, const TuiTelemetry& tel, bool perm_active) const;
+    const std::vector<std::string>& get_cached_chat_lines_locked(int width) const;
+    std::vector<std::string> build_chat_lines_locked(int width) const;
+    std::vector<std::string> build_composer(int cols, const TuiTelemetry& tel) const;
+    void overlay_permission_modal(std::vector<std::string>& frame, int cols, int rows,
+                                  const PermissionRequest& perm) const;
 
+    mutable std::mutex state_mu_;
     TuiTelemetry telemetry_{};
     std::vector<ChatMessage> messages_;
+    uint64_t chat_rev_ = 1;
     PermissionRequest permission_{};
     TuiCallbacks callbacks_{};
 
-    // Input composer state (cursor_byte_ is always on a UTF-8 codepoint boundary)
+    // Cached rendered chat lines (invalidated only when chat_rev_ or width changes)
+    mutable uint64_t cached_chat_rev_ = 0;
+    mutable int cached_chat_width_ = 0;
+    mutable std::vector<std::string> cached_chat_lines_;
+
+    // Cached mascot rows (invalidated only when state, anim tick, or voice bucket changes)
+    mutable uint64_t cached_mascot_tick_ = UINT64_MAX;
+    mutable MascotState cached_mascot_state_ = MascotState::IDLE;
+    mutable int cached_mascot_voice_bucket_ = -1;
+    mutable std::vector<std::string> cached_mascot_rows_;
+
+    // Input composer state (cursor_byte_ is always on a UTF-8 codepoint boundary; main-thread owned)
     std::string input_buf_;
     size_t cursor_byte_ = 0;
     std::vector<std::string> history_;
@@ -179,8 +208,10 @@ private:
     int scroll_offset_ = 0; // 0 = pinned to bottom
     mutable int last_chat_max_scroll_ = 0;
     uint64_t tick_ = 0;
-    bool active_ = false;
-    bool dirty_ = true;
+    std::chrono::steady_clock::time_point last_anim_tp_{};
+    std::atomic<bool> active_{false};
+    std::atomic<bool> dirty_{true};
+    int wakeup_fd_ = -1;
     int last_cols_ = 0;
     int last_rows_ = 0;
     std::vector<std::string> prev_rows_;

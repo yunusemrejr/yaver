@@ -14,6 +14,7 @@ models/*.gguf
 models/loras/*.ylora
 models/hf_bundle/
 models/hf_release/
+models/training_metrics.json
 
 # Local runtime state & scratch
 .yaver_state/

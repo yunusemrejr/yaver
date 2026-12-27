@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1168,9 +1170,9 @@ std::vector<int16_t> synthesize_phonemes_klatt_robotic(const std::vector<Phoneme
     return out;
 }
 
-bool executable_in_path(const char* name) noexcept {
+std::string resolve_executable_in_path(const char* name) noexcept {
     const char* path_env = std::getenv("PATH");
-    if (!path_env || !*path_env) return false;
+    if (!path_env || !*path_env) return {};
     std::string_view p(path_env);
     while (!p.empty()) {
         const size_t colon = p.find(':');
@@ -1179,12 +1181,26 @@ bool executable_in_path(const char* name) noexcept {
             std::string full(dir);
             if (full.back() != '/') full.push_back('/');
             full.append(name);
-            if (::access(full.c_str(), X_OK) == 0) return true;
+            struct stat st{};
+            if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                ::access(full.c_str(), X_OK) == 0) {
+                return full;
+            }
         }
         if (colon == std::string_view::npos) break;
         p.remove_prefix(colon + 1);
     }
-    return false;
+    return {};
+}
+
+int try_pidfd_open(pid_t pid) noexcept {
+#ifdef SYS_pidfd_open
+    const long fd = ::syscall(SYS_pidfd_open, pid, 0);
+    return (fd >= 0) ? static_cast<int>(fd) : -1;
+#else
+    (void)pid;
+    return -1;
+#endif
 }
 
 float compute_rms(const int16_t* samples, size_t n) noexcept {
@@ -1221,15 +1237,38 @@ void reap_player_pid(pid_t pid, bool send_sigterm) noexcept {
 } // namespace
 
 RoboticTTS::RoboticTTS() {
+    int wake_fds[2] = {-1, -1};
+    if (::pipe2(wake_fds, O_CLOEXEC | O_NONBLOCK) == 0) {
+        wake_read_fd_ = wake_fds[0];
+        wake_write_fd_ = wake_fds[1];
+    }
+    player_path_ = resolve_executable_in_path("pw-cat");
+    if (!player_path_.empty()) {
+        player_is_pipewire_ = true;
+    } else {
+        player_path_ = resolve_executable_in_path("aplay");
+        if (!player_path_.empty()) {
+            player_is_alsa_ = true;
+        }
+    }
     worker_ = std::thread(&RoboticTTS::worker_loop, this);
 }
 
 RoboticTTS::~RoboticTTS() {
     stop_worker_.store(true, std::memory_order_release);
     epoch_.fetch_add(1, std::memory_order_acq_rel);
-    kill_active_player();
+    signal_wake_pipe();
     cv_.notify_all();
+    kill_active_player();
     if (worker_.joinable()) worker_.join();
+    if (wake_read_fd_ >= 0) {
+        ::close(wake_read_fd_);
+        wake_read_fd_ = -1;
+    }
+    if (wake_write_fd_ >= 0) {
+        ::close(wake_write_fd_);
+        wake_write_fd_ = -1;
+    }
 }
 
 bool RoboticTTS::is_likely_english(std::string_view text) noexcept {
@@ -1620,6 +1659,11 @@ void RoboticTTS::flush() {
     extract_ready_clauses_locked(true);
 }
 
+void RoboticTTS::reset_parser_state() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reset_stream_state_locked();
+}
+
 void RoboticTTS::stop_speaking() {
     epoch_.fetch_add(1, std::memory_order_acq_rel);
     {
@@ -1627,10 +1671,11 @@ void RoboticTTS::stop_speaking() {
         queue_.clear();
         reset_stream_state_locked();
     }
+    signal_wake_pipe();
+    cv_.notify_all();
     kill_active_player();
     speaking_.store(false, std::memory_order_relaxed);
     current_level_.store(0.0f, std::memory_order_relaxed);
-    cv_.notify_all();
     idle_cv_.notify_all();
 }
 
@@ -1657,10 +1702,30 @@ TTSStats RoboticTTS::stats() const {
     return stats_;
 }
 
+void RoboticTTS::signal_wake_pipe() noexcept {
+    if (wake_write_fd_ < 0) return;
+    const uint8_t b = 1;
+    while (::write(wake_write_fd_, &b, 1) < 0 && errno == EINTR) {}
+}
+
+void RoboticTTS::drain_wake_pipe() noexcept {
+    if (wake_read_fd_ < 0) return;
+    uint8_t buf[64];
+    while (true) {
+        const ssize_t n = ::read(wake_read_fd_, buf, sizeof(buf));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
 void RoboticTTS::kill_active_player() noexcept {
+    signal_wake_pipe();
     int pid = -1;
     {
-        std::lock_guard<std::mutex> plock(proc_mutex_);
+        std::unique_lock<std::mutex> plock(proc_mutex_);
+        // Ensure worker is not currently inside poll() on active_fd_ before closing it.
+        proc_cv_.wait(plock, [this]() { return !polling_fd_; });
         pid = active_pid_;
         if (active_fd_ >= 0) {
             ::close(active_fd_);
@@ -1676,7 +1741,7 @@ void RoboticTTS::kill_active_player() noexcept {
 void RoboticTTS::emit_silent_level_envelope(const std::vector<int16_t>& pcm, uint64_t expected_epoch) {
     if (pcm.empty()) return;
     constexpr size_t kFrame = 441u; // 20 ms
-    float peak_env = 0.0f;
+    std::unique_lock<std::mutex> lock(mutex_);
     for (size_t off = 0; off < pcm.size(); off += kFrame) {
         if (stop_worker_.load(std::memory_order_relaxed) ||
             epoch_.load(std::memory_order_acquire) != expected_epoch) {
@@ -1684,19 +1749,25 @@ void RoboticTTS::emit_silent_level_envelope(const std::vector<int16_t>& pcm, uin
         }
         const size_t n = std::min(kFrame, pcm.size() - off);
         const float rms = compute_rms(pcm.data() + off, n);
-        if (rms > peak_env) peak_env = rms;
         current_level_.store(rms, std::memory_order_relaxed);
+        // Compact 1 ms cadence keeps silent envelope responsive and interruptible
+        // without exceeding caller wait_idle() budgets.
+        if (cv_.wait_for(lock, std::chrono::milliseconds(1), [this, expected_epoch]() {
+                return stop_worker_.load(std::memory_order_relaxed) ||
+                       epoch_.load(std::memory_order_acquire) != expected_epoch;
+            })) {
+            break;
+        }
     }
     current_level_.store(0.0f, std::memory_order_relaxed);
-    (void)peak_env;
 }
 
 void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expected_epoch) {
     if (pcm.empty()) return;
 
-    const bool use_pw = executable_in_path("pw-cat");
-    const bool use_alsa = !use_pw && executable_in_path("aplay");
-    if (!use_pw && !use_alsa) {
+    const bool use_pw = player_is_pipewire_;
+    const bool use_alsa = player_is_alsa_;
+    if (player_path_.empty() || (!use_pw && !use_alsa)) {
         emit_silent_level_envelope(pcm, expected_epoch);
         return;
     }
@@ -1705,6 +1776,12 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.using_pipewire = use_pw;
         stats_.using_alsa = use_alsa;
+    }
+
+    drain_wake_pipe();
+    if (stop_worker_.load(std::memory_order_relaxed) ||
+        epoch_.load(std::memory_order_acquire) != expected_epoch) {
+        return;
     }
 
     int pipefd[2] = {-1, -1};
@@ -1743,7 +1820,7 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
                 const_cast<char*>("-"),
                 nullptr
             };
-            ::execvp("pw-cat", argv);
+            ::execv(player_path_.c_str(), argv);
         } else {
             char* const argv[] = {
                 const_cast<char*>("aplay"),
@@ -1757,7 +1834,7 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
                 const_cast<char*>("-"),
                 nullptr
             };
-            ::execvp("aplay", argv);
+            ::execv(player_path_.c_str(), argv);
         }
         _exit(127);
     }
@@ -1786,8 +1863,8 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
     }
 
     // Stream 20 ms chunks so TUI mouth/eye equalizer animates smoothly in sync.
-    // Guard every write under proc_mutex_ on an O_NONBLOCK pipe so kill_active_player()
-    // can never close active_fd_ concurrently (preventing FD-reuse writes) or deadlock.
+    // Guard every write under proc_mutex_ on an O_NONBLOCK pipe and wait via poll()
+    // with the wake self-pipe so cancellations wake immediately with zero FD races.
     constexpr size_t kChunkSamples = 441u;
     size_t offset = 0;
     bool cancelled = false;
@@ -1804,16 +1881,12 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
         size_t bytes_left = n * sizeof(int16_t);
         bool write_ok = true;
         while (bytes_left > 0) {
-            if (stop_worker_.load(std::memory_order_relaxed) ||
-                epoch_.load(std::memory_order_acquire) != expected_epoch) {
-                cancelled = true;
-                write_ok = false;
-                break;
-            }
-            bool need_wait = false;
+            int fd_to_poll = -1;
             {
                 std::lock_guard<std::mutex> plock(proc_mutex_);
-                if (active_pid_ != static_cast<int>(pid) || active_fd_ < 0) {
+                if (stop_worker_.load(std::memory_order_relaxed) ||
+                    epoch_.load(std::memory_order_acquire) != expected_epoch ||
+                    active_pid_ != static_cast<int>(pid) || active_fd_ < 0) {
                     cancelled = true;
                     write_ok = false;
                     break;
@@ -1822,20 +1895,46 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
                 if (wr > 0) {
                     ptr += wr;
                     bytes_left -= static_cast<size_t>(wr);
-                } else if (wr == 0) {
+                    continue;
+                }
+                if (wr == 0) {
                     write_ok = false;
                     break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    need_wait = true;
+                }
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    fd_to_poll = active_fd_;
+                    polling_fd_ = true;
                 } else {
                     write_ok = false;
                     break;
                 }
             }
-            if (need_wait) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (fd_to_poll >= 0) {
+                struct pollfd pfds[2]{};
+                pfds[0].fd = fd_to_poll;
+                pfds[0].events = POLLOUT;
+                nfds_t nfds = 1;
+                int timeout_ms = 50;
+                if (wake_read_fd_ >= 0) {
+                    pfds[1].fd = wake_read_fd_;
+                    pfds[1].events = POLLIN;
+                    nfds = 2;
+                    timeout_ms = 250;
+                }
+                const int pr = ::poll(pfds, nfds, timeout_ms);
+                {
+                    std::lock_guard<std::mutex> plock(proc_mutex_);
+                    polling_fd_ = false;
+                }
+                proc_cv_.notify_all();
+                if (pr > 0 && nfds == 2 && (pfds[1].revents & POLLIN) != 0) {
+                    drain_wake_pipe();
+                }
+                if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    write_ok = false;
+                    break;
+                }
             }
         }
         if (!write_ok) break;
@@ -1843,12 +1942,16 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
     }
 
     // Close pipe write end so player receives EOF and can drain remaining audio.
-    // Keep active_pid_ registered until reaped so kill_active_player() can interrupt drain.
+    // Open pidfd (when supported) under proc_mutex_ so wait uses poll() with zero sleep loops.
+    int pidfd = -1;
     {
         std::lock_guard<std::mutex> plock(proc_mutex_);
-        if (active_pid_ == static_cast<int>(pid) && active_fd_ >= 0) {
-            ::close(active_fd_);
-            active_fd_ = -1;
+        if (active_pid_ == static_cast<int>(pid)) {
+            if (active_fd_ >= 0) {
+                ::close(active_fd_);
+                active_fd_ = -1;
+            }
+            pidfd = try_pidfd_open(pid);
         }
     }
 
@@ -1875,8 +1978,33 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
             reap_player_pid(static_cast<pid_t>(pid_to_kill), true);
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        struct pollfd pfds[2]{};
+        nfds_t nfds = 0;
+        int timeout_ms = 20;
+        if (pidfd >= 0) {
+            pfds[nfds].fd = pidfd;
+            pfds[nfds].events = POLLIN;
+            ++nfds;
+            timeout_ms = (wake_read_fd_ >= 0) ? -1 : 50;
+        }
+        if (wake_read_fd_ >= 0) {
+            pfds[nfds].fd = wake_read_fd_;
+            pfds[nfds].events = POLLIN;
+            ++nfds;
+        }
+        if (nfds > 0) {
+            const int pr = ::poll(pfds, nfds, timeout_ms);
+            if (pr > 0 && wake_read_fd_ >= 0) {
+                const auto& wpfd = pfds[nfds - 1];
+                if (wpfd.fd == wake_read_fd_ && (wpfd.revents & POLLIN) != 0) {
+                    drain_wake_pipe();
+                }
+            }
+        } else {
+            ::poll(nullptr, 0, 20);
+        }
     }
+    if (pidfd >= 0) ::close(pidfd);
     current_level_.store(0.0f, std::memory_order_relaxed);
 }
 

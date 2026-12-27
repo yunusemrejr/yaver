@@ -1,5 +1,6 @@
 #include "model/ylora.hpp"
 
+#include "model/compute_pool.hpp"
 #include "model/quant_avx2.hpp"
 
 #include <algorithm>
@@ -530,7 +531,8 @@ void DynamicLoraBank::apply_delta_view(const ActiveLoraView& view, uint32_t laye
             continue;
         }
 
-        // Step 2: y += eff_scale * B * mid (OpenMP parallel across out_dim)
+        // Step 2: y += eff_scale * B * mid (ComputePool parallel across out_dim)
+        const int eff_threads = (out_dim >= 256) ? threads : 1;
         if (B.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
             for (int r = static_cast<int>(rank); r < padded_rank; ++r) {
                 scratch_mid[r] = 0.0f;
@@ -538,22 +540,20 @@ void DynamicLoraBank::apply_delta_view(const ActiveLoraView& view, uint32_t laye
             quant::quantize_row_q8_0(scratch_mid, scratch_mid_q8, padded_rank);
             const auto* b_blocks = static_cast<const BlockQ8_0*>(B.data);
             const int nb_r = padded_rank / 32;
-#if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
-#endif
-            for (int o = 0; o < out_dim; ++o) {
-                y[o] += eff_scale * quant::vec_dot_q8_0_q8_0(
-                    b_blocks + static_cast<size_t>(o) * nb_r, scratch_mid_q8, padded_rank);
-            }
+            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
+                for (int o = o_begin; o < o_end; ++o) {
+                    y[o] += eff_scale * quant::vec_dot_q8_0_q8_0(
+                        b_blocks + static_cast<size_t>(o) * nb_r, scratch_mid_q8, padded_rank);
+                }
+            });
         } else if (B.dtype == static_cast<uint32_t>(YvrDType::F32)) {
             const auto* b_f32 = static_cast<const float*>(B.data);
-#if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
-#endif
-            for (int o = 0; o < out_dim; ++o) {
-                y[o] += eff_scale * quant::vec_dot_f32_avx2(
-                    b_f32 + static_cast<size_t>(o) * rank, scratch_mid, static_cast<int>(rank));
-            }
+            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
+                for (int o = o_begin; o < o_end; ++o) {
+                    y[o] += eff_scale * quant::vec_dot_f32_avx2(
+                        b_f32 + static_cast<size_t>(o) * rank, scratch_mid, static_cast<int>(rank));
+                }
+            });
         }
     }
 }
@@ -583,7 +583,11 @@ void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_
         if (padded_rank <= 0 || padded_rank > 1024) continue;
 
         const float eff_scale = item.eff_scale;
-        std::vector<float> mid(static_cast<size_t>(batch_size) * padded_rank, 0.0f);
+        const size_t mid_elems = static_cast<size_t>(batch_size) * padded_rank;
+        thread_local std::vector<float> tl_mid;
+        thread_local std::vector<BlockQ8_0> tl_mid_q8;
+        if (tl_mid.size() < mid_elems) tl_mid.resize(mid_elems);
+        std::fill_n(tl_mid.data(), mid_elems, 0.0f);
 
         // Step 1: mid[b, r] = A[r] . x[b] (shares A row across all batch_size tokens)
         if (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0) && x_q8_batch) {
@@ -593,7 +597,7 @@ void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_
             for (uint32_t r = 0; r < rank; ++r) {
                 const BlockQ8_0* a_row = a_blocks + static_cast<size_t>(r) * nb_in;
                 for (int b = 0; b < batch_size; ++b) {
-                    mid[static_cast<size_t>(b) * padded_rank + r] =
+                    tl_mid[static_cast<size_t>(b) * padded_rank + r] =
                         quant::vec_dot_q8_0_q8_0(a_row, x_q8_batch + static_cast<size_t>(b) * nb_in, a_dot_cols);
                 }
             }
@@ -602,7 +606,7 @@ void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_
             for (uint32_t r = 0; r < rank; ++r) {
                 const float* a_row = a_f32 + static_cast<size_t>(r) * in_dim;
                 for (int b = 0; b < batch_size; ++b) {
-                    mid[static_cast<size_t>(b) * padded_rank + r] =
+                    tl_mid[static_cast<size_t>(b) * padded_rank + r] =
                         quant::vec_dot_f32_avx2(a_row, x_f32_batch + static_cast<size_t>(b) * in_dim, in_dim);
                 }
             }
@@ -610,40 +614,40 @@ void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_
             continue;
         }
 
-        // Step 2: y[b, o] += eff_scale * B[o] . mid[b] (shares B[o] across all batch_size tokens, OpenMP over o)
+        // Step 2: y[b, o] += eff_scale * B[o] . mid[b] (shares B[o] across all batch_size tokens, ComputePool over o)
+        const int eff_threads = (out_dim >= 256) ? threads : 1;
         if (B.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
-            std::vector<BlockQ8_0> mid_q8(static_cast<size_t>(batch_size) * nb_r);
+            const size_t q8_elems = static_cast<size_t>(batch_size) * nb_r;
+            if (tl_mid_q8.size() < q8_elems) tl_mid_q8.resize(q8_elems);
             for (int b = 0; b < batch_size; ++b) {
-                quant::quantize_row_q8_0(mid.data() + static_cast<size_t>(b) * padded_rank,
-                                         mid_q8.data() + static_cast<size_t>(b) * nb_r,
+                quant::quantize_row_q8_0(tl_mid.data() + static_cast<size_t>(b) * padded_rank,
+                                         tl_mid_q8.data() + static_cast<size_t>(b) * nb_r,
                                          padded_rank);
             }
             const auto* b_blocks = static_cast<const BlockQ8_0*>(B.data);
-#if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
-#endif
-            for (int o = 0; o < out_dim; ++o) {
-                const BlockQ8_0* b_row = b_blocks + static_cast<size_t>(o) * nb_r;
-                for (int b = 0; b < batch_size; ++b) {
-                    y_batch[static_cast<size_t>(b) * out_dim + o] +=
-                        eff_scale * quant::vec_dot_q8_0_q8_0(
-                                        b_row, mid_q8.data() + static_cast<size_t>(b) * nb_r, padded_rank);
+            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
+                for (int o = o_begin; o < o_end; ++o) {
+                    const BlockQ8_0* b_row = b_blocks + static_cast<size_t>(o) * nb_r;
+                    for (int b = 0; b < batch_size; ++b) {
+                        y_batch[static_cast<size_t>(b) * out_dim + o] +=
+                            eff_scale * quant::vec_dot_q8_0_q8_0(
+                                            b_row, tl_mid_q8.data() + static_cast<size_t>(b) * nb_r, padded_rank);
+                    }
                 }
-            }
+            });
         } else if (B.dtype == static_cast<uint32_t>(YvrDType::F32)) {
             const auto* b_f32 = static_cast<const float*>(B.data);
-#if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
-#endif
-            for (int o = 0; o < out_dim; ++o) {
-                const float* b_row = b_f32 + static_cast<size_t>(o) * rank;
-                for (int b = 0; b < batch_size; ++b) {
-                    y_batch[static_cast<size_t>(b) * out_dim + o] +=
-                        eff_scale * quant::vec_dot_f32_avx2(
-                                        b_row, mid.data() + static_cast<size_t>(b) * padded_rank,
-                                        static_cast<int>(rank));
+            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
+                for (int o = o_begin; o < o_end; ++o) {
+                    const float* b_row = b_f32 + static_cast<size_t>(o) * rank;
+                    for (int b = 0; b < batch_size; ++b) {
+                        y_batch[static_cast<size_t>(b) * out_dim + o] +=
+                            eff_scale * quant::vec_dot_f32_avx2(
+                                            b_row, tl_mid.data() + static_cast<size_t>(b) * padded_rank,
+                                            static_cast<int>(rank));
+                    }
                 }
-            }
+            });
         }
     }
 }

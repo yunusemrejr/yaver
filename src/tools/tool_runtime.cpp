@@ -688,6 +688,11 @@ const std::array<std::string_view, ToolRuntime::kToolCount>& ToolRuntime::tool_n
         "doc_read",
         "doc_append",
         "doc_list",
+        "knowledge_search",
+        "knowledge_read",
+        "popup_open",
+        "popup_update",
+        "popup_list",
     };
     return kNames;
 }
@@ -695,6 +700,9 @@ const std::array<std::string_view, ToolRuntime::kToolCount>& ToolRuntime::tool_n
 ToolRuntime::ToolRuntime(ToolRuntimeConfig cfg)
     : memory_(cfg.memory),
       connectivity_(cfg.connectivity),
+      knowledge_(cfg.knowledge),
+      popup_templates_(cfg.popup_templates),
+      popups_(cfg.popups),
       permission_cb_(std::move(cfg.permission_cb)) {
     std::error_code ec;
     const fs::path ws = fs::absolute(cfg.workspace_root.empty() ? "." : cfg.workspace_root, ec);
@@ -1183,6 +1191,11 @@ ToolResult ToolRuntime::execute(std::string_view tool_name, const json::Value& a
     if (tool_name == "doc_read") return tool_doc_read(args);
     if (tool_name == "doc_append") return tool_doc_append(args);
     if (tool_name == "doc_list") return tool_doc_list(args);
+    if (tool_name == "knowledge_search") return tool_knowledge_search(args);
+    if (tool_name == "knowledge_read") return tool_knowledge_read(args);
+    if (tool_name == "popup_open") return tool_popup_open(args);
+    if (tool_name == "popup_update") return tool_popup_update(args);
+    if (tool_name == "popup_list") return tool_popup_list(args);
 
     ToolResult r;
     r.ok = false;
@@ -2225,6 +2238,398 @@ ToolResult ToolRuntime::tool_doc_list(const json::Value&) {
     }
     r.ok = true;
     r.data["docs"] = std::move(arr);
+    r.output = oss.str();
+    return r;
+}
+
+ToolResult ToolRuntime::tool_knowledge_search(const json::Value& args) {
+    ToolResult r;
+    r.tool_name = "knowledge_search";
+    if (!knowledge_ || !knowledge_->is_loaded()) {
+        r.output = "library04Kn0wledge is not loaded.";
+        return r;
+    }
+    const std::string query = trim_sv(args.get_string("query"));
+    if (query.empty()) {
+        r.output = "knowledge_search requires non-empty 'query'";
+        return r;
+    }
+
+    knowledge::SearchOptions opts;
+    opts.top_k = static_cast<size_t>(std::clamp<int64_t>(args.get_int("top_k", 5), 1, 12));
+    opts.templates_only = args.get_bool("templates_only", false);
+    opts.include_snippet = true;
+
+    const std::string source_str = trim_sv(args.get_string("source"));
+    if (!source_str.empty()) {
+        knowledge::SourceKind kind;
+        if (!knowledge::parse_source_kind(source_str, kind)) {
+            r.output = "Invalid 'source' filter '" + source_str +
+                       "' (expected wiki, skill, component, or template)";
+            return r;
+        }
+        opts.source_filter = static_cast<int>(kind);
+    }
+
+    const auto hits = knowledge_->search(query, opts);
+    json::Value arr = json::Value::make_array();
+    std::ostringstream oss;
+    for (size_t i = 0; i < hits.size(); ++i) {
+        const auto& h = hits[i];
+        const char* src = knowledge::source_kind_name(h.source);
+        json::Value scores = json::Value::make_object();
+        scores["bm25"] = h.bm25_score;
+        scores["semantic"] = h.semantic_score;
+        scores["rerank"] = h.rerank_score;
+        scores["final"] = h.final_score;
+
+        json::Value item = json::Value::make_object();
+        item["id"] = h.id;
+        item["title"] = h.title;
+        item["source"] = src;
+        item["category"] = h.category;
+        item["summary"] = h.summary;
+        item["tags"] = h.tags;
+        item["language"] = h.language;
+        item["snippet"] = h.snippet;
+        item["raw_bytes"] = static_cast<int>(h.raw_bytes);
+        item["is_html_template"] = h.is_html_template;
+        item["scores"] = scores;
+        item["bm25"] = h.bm25_score;
+        item["semantic"] = h.semantic_score;
+        item["rerank"] = h.rerank_score;
+        item["final"] = h.final_score;
+        arr.push_back(std::move(item));
+
+        oss << (i + 1) << ". [" << src << "] " << h.id << " — " << h.title
+            << " (bm25=" << h.bm25_score
+            << ", semantic=" << h.semantic_score
+            << ", rerank=" << h.rerank_score
+            << ", final=" << h.final_score << ")\n";
+        if (!h.summary.empty()) {
+            oss << "   " << h.summary << "\n";
+        } else if (!h.snippet.empty()) {
+            oss << "   " << h.snippet << "\n";
+        }
+    }
+
+    r.ok = true;
+    r.data["query"] = query;
+    r.data["count"] = static_cast<int>(hits.size());
+    r.data["hits"] = std::move(arr);
+    r.output = hits.empty() ? ("No library04Kn0wledge hits for: " + query) : oss.str();
+    return r;
+}
+
+ToolResult ToolRuntime::tool_knowledge_read(const json::Value& args) {
+    ToolResult r;
+    r.tool_name = "knowledge_read";
+    if (!knowledge_ || !knowledge_->is_loaded()) {
+        r.output = "library04Kn0wledge is not loaded.";
+        return r;
+    }
+    const std::string id = trim_sv(args.get_string("id"));
+    if (id.empty()) {
+        r.output = "knowledge_read requires non-empty 'id'";
+        return r;
+    }
+    const size_t max_bytes = static_cast<size_t>(std::clamp<int64_t>(args.get_int("max_bytes", 16384), 512, 65536));
+
+    std::string content;
+    knowledge::KnowledgeHit meta;
+    if (!knowledge_->read_doc(id, content, &meta, max_bytes)) {
+        r.output = "Knowledge document not found: " + id;
+        return r;
+    }
+
+    const char* src = knowledge::source_kind_name(meta.source);
+    const bool truncated = meta.raw_bytes > content.size();
+    r.ok = true;
+    r.data["id"] = meta.id.empty() ? id : meta.id;
+    r.data["title"] = meta.title;
+    r.data["source"] = src;
+    r.data["category"] = meta.category;
+    r.data["summary"] = meta.summary;
+    r.data["tags"] = meta.tags;
+    r.data["language"] = meta.language;
+    r.data["raw_bytes"] = static_cast<int>(meta.raw_bytes);
+    r.data["is_html_template"] = meta.is_html_template;
+    r.data["truncated"] = truncated;
+
+    std::ostringstream oss;
+    oss << "[" << src << "] " << (meta.id.empty() ? id : meta.id);
+    if (!meta.title.empty()) oss << " — " << meta.title;
+    oss << "\n";
+    if (!meta.category.empty()) oss << "category: " << meta.category << "\n";
+    if (!meta.language.empty()) oss << "language: " << meta.language << "\n";
+    if (!meta.tags.empty()) oss << "tags: " << meta.tags << "\n";
+    if (truncated) oss << "truncated: true (" << content.size() << "/" << meta.raw_bytes << " bytes)\n";
+    oss << "\n" << content;
+    r.output = oss.str();
+    return r;
+}
+
+ToolResult ToolRuntime::tool_popup_open(const json::Value& args) {
+    ToolResult r;
+    r.tool_name = "popup_open";
+
+    std::string title = args.get_string("title");
+    const std::string raw_html = args.get_string("html");
+    const std::string template_id_arg = trim_sv(args.get_string("template_id"));
+    const std::string prompt = args.get_string("prompt");
+    const bool has_width = args.contains("width") && args["width"].is_number();
+    const bool has_height = args.contains("height") && args["height"].is_number();
+    int width = static_cast<int>(std::clamp<int64_t>(args.get_int("width", 900), 240, 3840));
+    int height = static_cast<int>(std::clamp<int64_t>(args.get_int("height", 640), 180, 2160));
+
+    std::string resolved_template_id = template_id_arg;
+    std::string source_origin;
+    std::string final_html;
+
+    if (!raw_html.empty()) {
+        if (title.empty()) title = "YAVER Ephemeral Tool";
+        final_html = knowledge::PopupTemplateEngine::harden_ephemeral_html(raw_html, title);
+        source_origin = "inline_html";
+    } else if (!template_id_arg.empty()) {
+        bool loaded = false;
+        if (popup_templates_) {
+            knowledge::PopupRenderPlan plan;
+            if (popup_templates_->get_curated_template(template_id_arg, plan) && !plan.html.empty()) {
+                if (title.empty()) title = plan.title.empty() ? template_id_arg : plan.title;
+                if (!has_width && plan.width > 0) width = std::clamp(plan.width, 240, 3840);
+                if (!has_height && plan.height > 0) height = std::clamp(plan.height, 180, 2160);
+                resolved_template_id = plan.template_id.empty() ? template_id_arg : plan.template_id;
+                source_origin = plan.source_origin.empty() ? "curated" : plan.source_origin;
+                final_html = std::move(plan.html);
+                loaded = true;
+            }
+        }
+        if (!loaded && knowledge_ && knowledge_->is_loaded()) {
+            std::string doc_html;
+            knowledge::KnowledgeHit meta;
+            if (knowledge_->read_doc(template_id_arg, doc_html, &meta, 262144) && !doc_html.empty()) {
+                if (title.empty()) title = meta.title.empty() ? template_id_arg : meta.title;
+                resolved_template_id = meta.id.empty() ? template_id_arg : meta.id;
+                source_origin = "library04k";
+                final_html = knowledge::PopupTemplateEngine::harden_ephemeral_html(doc_html, title);
+                loaded = true;
+            }
+        }
+        if (!loaded) {
+            r.output = "Popup template not found: " + template_id_arg;
+            return r;
+        }
+    } else {
+        const std::string prompt_or_title = !prompt.empty() ? prompt : title;
+        if (prompt_or_title.empty()) {
+            r.output = "popup_open requires at least one of 'html', 'template_id', 'prompt', or 'title'";
+            return r;
+        }
+        if (!popup_templates_) {
+            r.output = "PopupTemplateEngine is not attached.";
+            return r;
+        }
+        knowledge::PopupRenderPlan plan = popup_templates_->plan_popup(prompt_or_title, knowledge_);
+        if (plan.html.empty()) {
+            r.output = "Could not plan ephemeral popup HTML for: " + prompt_or_title;
+            return r;
+        }
+        if (title.empty()) title = plan.title.empty() ? "YAVER Ephemeral Tool" : plan.title;
+        if (!has_width && plan.width > 0) width = std::clamp(plan.width, 240, 3840);
+        if (!has_height && plan.height > 0) height = std::clamp(plan.height, 180, 2160);
+        resolved_template_id = std::move(plan.template_id);
+        source_origin = plan.source_origin.empty() ? "planned" : std::move(plan.source_origin);
+        final_html = std::move(plan.html);
+    }
+
+    if (title.empty()) title = "YAVER Ephemeral Tool";
+
+    int64_t history_id = 0;
+    auto record_history = [&]() {
+        if (memory_ && memory_->is_open() && history_id == 0) {
+            history_id = memory_->record_popup_history(title, resolved_template_id, prompt, final_html, "");
+        }
+    };
+
+    r.data["title"] = title;
+    r.data["template_id"] = resolved_template_id;
+    r.data["source_origin"] = source_origin;
+    r.data["width"] = width;
+    r.data["height"] = height;
+    r.data["ephemeral"] = true;
+    r.data["html_bytes"] = static_cast<int>(final_html.size());
+
+    if (!popups_) {
+        record_history();
+        if (history_id > 0) r.data["history_id"] = static_cast<double>(history_id);
+        r.output = "PopupManager is not attached (popup code saved to Jarvis memory history).";
+        return r;
+    }
+
+    std::string err;
+    const uint64_t popup_id = popups_->open_popup(title, final_html, width, height, resolved_template_id, &err);
+    record_history();
+    if (history_id > 0) r.data["history_id"] = static_cast<double>(history_id);
+
+    if (popup_id == 0) {
+        r.data["popup_id"] = 0;
+        r.data["recorded_in_memory"] = (history_id > 0);
+        r.output = "Failed to open ephemeral popup: " + (err.empty() ? "unknown error" : err) +
+                   (history_id > 0 ? " (code preserved in Jarvis memory)" : "");
+        return r;
+    }
+
+    r.ok = true;
+    r.data["popup_id"] = static_cast<double>(popup_id);
+    r.data["recorded_in_memory"] = (history_id > 0);
+    std::ostringstream oss;
+    oss << "Opened ephemeral popup #" << popup_id << " \"" << title << "\" ("
+        << width << "x" << height << ", " << final_html.size() << " bytes, zero disk files)";
+    if (!resolved_template_id.empty()) oss << " [template=" << resolved_template_id << "]";
+    if (history_id > 0) oss << " [memory#" << history_id << "]";
+    r.output = oss.str();
+    return r;
+}
+
+ToolResult ToolRuntime::tool_popup_update(const json::Value& args) {
+    ToolResult r;
+    r.tool_name = "popup_update";
+    if (!popups_) {
+        r.output = "PopupManager is not attached.";
+        return r;
+    }
+
+    const int64_t raw_id = args.get_int("popup_id", 0);
+    const uint64_t popup_id = raw_id > 0 ? static_cast<uint64_t>(raw_id) : popups_->latest_open_id();
+    if (popup_id == 0) {
+        r.output = "No open ephemeral popup to update.";
+        return r;
+    }
+
+    const std::string raw_html = args.get_string("html");
+    const std::string js = args.get_string("js");
+    const std::string tweak = args.get_string("tweak");
+    std::string title = args.get_string("title");
+
+    if (raw_html.empty() && js.empty() && tweak.empty()) {
+        r.output = "popup_update requires at least one of 'js', 'tweak', or 'html'";
+        return r;
+    }
+
+    json::Value applied = json::Value::make_array();
+    std::ostringstream oss;
+    oss << "Updated popup #" << popup_id << ":";
+    std::string err;
+
+    if (!raw_html.empty()) {
+        if (title.empty()) {
+            const auto open = popups_->list_open();
+            for (const auto& info : open) {
+                if (info.id == popup_id && !info.title.empty()) {
+                    title = info.title;
+                    break;
+                }
+            }
+            if (title.empty()) title = "YAVER Ephemeral Tool";
+        }
+        const std::string hardened = knowledge::PopupTemplateEngine::harden_ephemeral_html(raw_html, title);
+        if (!popups_->update_popup_html(popup_id, title, hardened, 0, 0, &err)) {
+            r.output = "popup_update html reload failed for #" + std::to_string(popup_id) + ": " + err;
+            return r;
+        }
+        applied.push_back("html");
+        oss << " html(" << hardened.size() << "B)";
+        r.data["title"] = title;
+    }
+
+    if (!js.empty()) {
+        if (!popups_->patch_popup_js(popup_id, js, &err)) {
+            r.output = "popup_update js patch failed for #" + std::to_string(popup_id) + ": " + err;
+            return r;
+        }
+        applied.push_back("js");
+        oss << " js(" << js.size() << "B)";
+    }
+
+    if (!tweak.empty()) {
+        const std::string patch_js = knowledge::PopupTemplateEngine::build_eval_js_patch(tweak);
+        if (patch_js.empty()) {
+            r.output = "popup_update could not synthesize JS patch for tweak: " + tweak;
+            return r;
+        }
+        if (!popups_->patch_popup_js(popup_id, patch_js, &err)) {
+            r.output = "popup_update tweak patch failed for #" + std::to_string(popup_id) + ": " + err;
+            return r;
+        }
+        applied.push_back("tweak");
+        oss << " tweak(\"" << tweak << "\")";
+    }
+
+    r.ok = true;
+    r.data["popup_id"] = static_cast<double>(popup_id);
+    r.data["applied"] = std::move(applied);
+    r.output = oss.str();
+    return r;
+}
+
+ToolResult ToolRuntime::tool_popup_list(const json::Value&) {
+    ToolResult r;
+    r.tool_name = "popup_list";
+
+    json::Value open_arr = json::Value::make_array();
+    json::Value hist_arr = json::Value::make_array();
+    std::ostringstream oss;
+
+    if (popups_) {
+        const auto open = popups_->list_open();
+        oss << "Open ephemeral popups (" << open.size() << "):\n";
+        for (const auto& info : open) {
+            json::Value item = json::Value::make_object();
+            item["id"] = static_cast<double>(info.id);
+            item["title"] = info.title;
+            item["template_id"] = info.template_id;
+            item["width"] = info.width;
+            item["height"] = info.height;
+            item["pid"] = info.pid;
+            item["alive"] = info.alive;
+            item["opened_ts"] = static_cast<double>(info.opened_ts);
+            open_arr.push_back(std::move(item));
+
+            oss << "  #" << info.id << " \"" << info.title << "\" ("
+                << info.width << "x" << info.height << ", alive=" << (info.alive ? "true" : "false") << ")";
+            if (!info.template_id.empty()) oss << " [template=" << info.template_id << "]";
+            oss << "\n";
+        }
+    } else {
+        oss << "Open ephemeral popups: PopupManager not attached.\n";
+    }
+
+    if (memory_ && memory_->is_open()) {
+        const auto hist = memory_->get_recent_popups(10);
+        oss << "Recent popup history (" << hist.size() << "):\n";
+        for (const auto& rec : hist) {
+            json::Value item = json::Value::make_object();
+            item["id"] = static_cast<double>(rec.id);
+            item["ts"] = static_cast<double>(rec.ts);
+            item["title"] = rec.title;
+            item["template_id"] = rec.template_id;
+            item["prompt"] = rec.prompt;
+            item["html_bytes"] = static_cast<int>(rec.html_code.size());
+            item["saved_path"] = rec.saved_path;
+            hist_arr.push_back(std::move(item));
+
+            oss << "  [mem#" << rec.id << "] \"" << rec.title << "\" ("
+                << rec.html_code.size() << "B";
+            if (!rec.template_id.empty()) oss << ", template=" << rec.template_id;
+            oss << ")\n";
+        }
+    } else {
+        oss << "Recent popup history: JarvisMemory not attached or not open.\n";
+    }
+
+    r.ok = true;
+    r.data["open"] = std::move(open_arr);
+    r.data["history"] = std::move(hist_arr);
     r.output = oss.str();
     return r;
 }

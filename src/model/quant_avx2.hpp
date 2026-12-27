@@ -33,13 +33,25 @@ float vec_dot_q8_0_q8_0_scalar(const BlockQ8_0* w, const BlockQ8_0* x, int n);
 float vec_dot_q4_0_q8_0(const BlockQ4_0* w, const BlockQ8_0* x, int n);
 float vec_dot_q8_0_q8_0(const BlockQ8_0* w, const BlockQ8_0* x, int n);
 
-// Dense F32 SIMD helpers
+// Dense F32 & INT8 SIMD helpers
 float vec_dot_f32_avx2(const float* a, const float* b, int n);
 float cosine_similarity_avx2(const float* a, const float* b, int n);
+int32_t vec_dot_i8_avx2(const int8_t* a, const int8_t* b, int n);
 
-// Matrix-vector and batched matrix-matrix products (OpenMP parallel over output rows)
+// Matrix-vector and batched matrix-matrix products (ComputePool parallel over output rows)
 void matvec_q4_0(const BlockQ4_0* w, const BlockQ8_0* x, float* y, int out_dim, int in_dim,
                  int num_threads = DEFAULT_MAX_THREADS);
+// Fused Q+K+V single-dispatch projection (cuts 3 thread barriers to 1 per layer)
+void matvec_q4_0_qkv(const BlockQ4_0* wq, const BlockQ4_0* wk, const BlockQ4_0* wv,
+                     const BlockQ8_0* x, float* q_out, float* k_out, float* v_out,
+                     int q_dim, int kv_dim, int in_dim,
+                     int num_threads = DEFAULT_MAX_THREADS);
+// Fused Gate+Up (and optional inline SwiGLU) single-dispatch projection
+void matvec_q4_0_gate_up(const BlockQ4_0* w_gate, const BlockQ4_0* w_up,
+                         const BlockQ8_0* x, float* gate_out, float* up_out,
+                         float* ffn_mid_out, bool fuse_silu,
+                         int ffn_dim, int in_dim,
+                         int num_threads = DEFAULT_MAX_THREADS);
 void matvec_q4_0_batch(const BlockQ4_0* w, const BlockQ8_0* x_batch, float* y_batch,
                        int batch_size, int out_dim, int in_dim,
                        int num_threads = DEFAULT_MAX_THREADS);

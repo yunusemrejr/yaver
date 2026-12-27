@@ -8,25 +8,28 @@ ifeq ($(HAS_AVX2)$(HAS_FMA)$(HAS_F16C),avx2fmaf16c)
     SIMD_FLAGS := -mavx2 -mfma -mf16c
 endif
 
-CXXFLAGS := -std=c++20 -O3 $(SIMD_FLAGS) -fopenmp -Wall -Wextra -Isrc
-LDFLAGS  := -lsqlite3 -lpthread -fopenmp
+CXXFLAGS := -std=c++20 -O3 $(SIMD_FLAGS) -Wall -Wextra -Isrc
+LDFLAGS  := -lsqlite3 -lpthread -llzma
 
-BUILD_DIR := build
-OBJ_DIR   := $(BUILD_DIR)/obj
-TEST_DIR  := $(BUILD_DIR)/tests
-BIN       := $(BUILD_DIR)/yaver
+BUILD_DIR  := build
+OBJ_DIR    := $(BUILD_DIR)/obj
+TEST_DIR   := $(BUILD_DIR)/tests
+BIN        := $(BUILD_DIR)/yaver
+POPUP_BIN  := $(BUILD_DIR)/yaver-popup
+HAS_WEBKIT := $(shell pkg-config --exists gtk+-3.0 webkit2gtk-4.1 && echo 1)
 
-ALL_SRCS := $(shell find src -name '*.cpp' | sort)
-MAIN_SRC := src/main.cpp
-LIB_SRCS := $(filter-out $(MAIN_SRC),$(ALL_SRCS))
-LIB_OBJS := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(LIB_SRCS))
-MAIN_OBJ := $(OBJ_DIR)/main.o
+POPUP_SRC := src/popup/popup_helper.cpp
+ALL_SRCS  := $(shell find src -name '*.cpp' | sort)
+MAIN_SRC  := src/main.cpp
+LIB_SRCS  := $(filter-out $(MAIN_SRC) $(POPUP_SRC),$(ALL_SRCS))
+LIB_OBJS  := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(LIB_SRCS))
+MAIN_OBJ  := $(OBJ_DIR)/main.o
 
-TEST_NAMES := test_inference_ml test_memory_tools test_tts_tui test_app_e2e
+TEST_NAMES := test_inference_ml test_memory_tools test_tts_tui test_app_e2e $(if $(wildcard tests/test_library04k.cpp),test_library04k)
 
 .PHONY: all test install clean
 
-all: $(BIN)
+all: $(BIN) $(if $(HAS_WEBKIT),$(POPUP_BIN))
 
 $(BIN): $(LIB_OBJS) $(MAIN_OBJ)
 	@mkdir -p $(BUILD_DIR)
@@ -34,6 +37,18 @@ $(BIN): $(LIB_OBJS) $(MAIN_OBJ)
 	@strip --strip-unneeded $@ 2>/dev/null || true
 	@printf "[YAVER] Built %s (SIMD: %s, stripped size: %s)\n" \
 		"$@" "$(if $(SIMD_FLAGS),$(SIMD_FLAGS),scalar)" "$$(du -h $@ | cut -f1)"
+
+ifneq ($(HAS_WEBKIT),)
+WEBKIT_CFLAGS := $(shell pkg-config --cflags gtk+-3.0 webkit2gtk-4.1)
+WEBKIT_LIBS   := $(shell pkg-config --libs gtk+-3.0 webkit2gtk-4.1)
+
+$(POPUP_BIN): $(POPUP_SRC) src/popup/popup_protocol.hpp
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Isrc $(WEBKIT_CFLAGS) -o $@ $(POPUP_SRC) $(WEBKIT_LIBS)
+	@strip --strip-unneeded $@ 2>/dev/null || true
+	@printf "[YAVER] Built %s (WebKitGTK popup helper, stripped size: %s)\n" \
+		"$@" "$$(du -h $@ | cut -f1)"
+endif
 
 $(OBJ_DIR)/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
@@ -52,9 +67,9 @@ test: $(LIB_OBJS)
 		rm -f $(TEST_DIR)/$$t; \
 	done; \
 	rmdir $(TEST_DIR) 2>/dev/null || true
-	@echo "[TEST] All 4 test suites passed."
+	@echo "[TEST] All $(words $(TEST_NAMES)) test suites passed."
 
-install: $(BIN)
+install: $(BIN) $(if $(HAS_WEBKIT),$(POPUP_BIN))
 	./install_launcher.sh
 
 clean:

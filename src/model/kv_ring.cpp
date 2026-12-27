@@ -262,6 +262,53 @@ bool ContinuousKvRing::restore_metadata(const KvRingSnapshot& snap) {
     return true;
 }
 
+bool ContinuousKvRing::rollback_to(const KvRingSnapshot& snap) {
+    if (!initialized_) return false;
+    if (snap.num_layers != cfg_.num_layers ||
+        snap.sink_capacity != cfg_.sink_tokens ||
+        snap.ring_capacity != cfg_.ring_capacity ||
+        snap.slots.size() != slots_.size()) {
+        return false;
+    }
+    if (snap.next_logical_pos < 0 || snap.next_logical_pos > next_logical_pos_) {
+        return false;
+    }
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        const auto& m = snap.slots[i];
+        const auto& cur = slots_[i].meta;
+        if (m.sink_len > cfg_.sink_tokens ||
+            m.ring_len > cfg_.ring_capacity ||
+            m.ring_head >= cfg_.ring_capacity) {
+            return false;
+        }
+        if (cur.total_pushed < m.total_pushed) return false;
+        if ((cur.total_pushed - m.total_pushed) > cfg_.ring_capacity) return false;
+        if (cur.evicted_count != m.evicted_count) return false;
+    }
+    next_logical_pos_ = snap.next_logical_pos;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        slots_[i].meta = snap.slots[i];
+    }
+    return true;
+}
+
+void ContinuousKvRing::sync_slot_from_zero(uint32_t layer, uint32_t dst_slot) {
+    if (!initialized_ || layer >= cfg_.num_layers || dst_slot == 0) return;
+    if (dst_slot >= layer_slot_count_[layer]) return;
+    const SlotBuffer& src = slots_[layer_slot_offset_[layer]];
+    SlotBuffer& dst = slots_[layer_slot_offset_[layer] + dst_slot];
+    dst.meta = src.meta;
+    if (!src.k.empty() && dst.k.size() == src.k.size()) {
+        std::memcpy(dst.k.data(), src.k.data(), src.k.size() * sizeof(uint16_t));
+    }
+    if (!src.v.empty() && dst.v.size() == src.v.size()) {
+        std::memcpy(dst.v.data(), src.v.data(), src.v.size() * sizeof(uint16_t));
+    }
+    if (!src.pos.empty() && dst.pos.size() == src.pos.size()) {
+        std::memcpy(dst.pos.data(), src.pos.data(), src.pos.size() * sizeof(int64_t));
+    }
+}
+
 bool ContinuousKvRing::save_metadata(const std::string& path) const {
     if (!initialized_) return false;
     const std::string tmp = path + ".tmp";

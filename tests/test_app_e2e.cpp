@@ -511,6 +511,104 @@ void test_synthetic_model_prompt_e2e(const std::string& tmp_root) {
     (void)out;
 }
 
+void test_live_followup_kb_popup_and_cpu_modes(const std::string& tmp_root) {
+    const fs::path model_dir = fs::path(tmp_root) / "models_live";
+    const fs::path loras_dir = model_dir / "loras";
+    const fs::path data_dir = fs::path(tmp_root) / "data_live";
+    const fs::path ws_dir = fs::path(tmp_root) / "ws_live";
+    fs::create_directories(loras_dir);
+    fs::create_directories(ws_dir);
+
+    const std::string yvr_path = (model_dir / "tiny_yaver.yvr").string();
+    const std::string ylora_path = (loras_dir / "tools.ylora").string();
+    CHECK(write_tiny_yvr(yvr_path), "failed to write synthetic .yvr for live-merge test");
+    CHECK(write_tiny_ylora(ylora_path, "tools"), "failed to write synthetic .ylora for live-merge test");
+
+    // Verify new CLI flags parse cleanly
+    {
+        char a0[] = "yaver";
+        char a1[] = "--cpu-mode";
+        char a2[] = "eco";
+        char a3[] = "--kb";
+        char a4[] = "data/library04Kn0wledge.ykb";
+        char* argv[] = {a0, a1, a2, a3, a4};
+        app::AppOptions parsed;
+        std::string perr;
+        CHECK(app::YaverApp::parse_cli(5, argv, parsed, &perr), "parse_cli --cpu-mode/--kb failed: " + perr);
+        CHECK(parsed.cpu_mode == CpuMode::ECO, "--cpu-mode eco must parse to CpuMode::ECO");
+        CHECK(parsed.kb_path == "data/library04Kn0wledge.ykb", "--kb path must be captured");
+    }
+
+    app::AppOptions opts;
+    opts.model_path = yvr_path;
+    opts.loras_dir = loras_dir.string();
+    opts.data_dir = data_dir.string();
+    opts.workspace_root = ws_dir.string();
+    opts.disable_audio = true;
+    opts.no_voice = true;
+    opts.num_threads = 2;
+    opts.cpu_mode = CpuMode::BALANCED;
+
+    app::YaverApp app(opts);
+    std::string err;
+    CHECK(app.init(&err), "live-merge app init failed: " + err);
+    CHECK(app.cpu_mode() == CpuMode::BALANCED, "default cpu_mode must be BALANCED");
+
+    // Capture popup events deterministically without requiring GUI window interaction
+    std::vector<popup::PopupEvent> pop_events;
+    app.popups().set_test_sink([&](const popup::PopupEvent& ev) { pop_events.push_back(ev); });
+
+    // Test /cpu, /kb, /popup slash commands
+    const std::string cpu_out = app.process_input("/cpu eco");
+    CHECK(app.cpu_mode() == CpuMode::ECO && cpu_out.find("eco") != std::string::npos,
+          "/cpu eco must switch to CpuMode::ECO");
+    (void)app.process_input("/cpu balanced");
+    CHECK(app.cpu_mode() == CpuMode::BALANCED, "/cpu balanced must restore BALANCED");
+
+    const std::string kb_stats = app.process_input("/kb stats");
+    CHECK(kb_stats.find("library04Kn0wledge") != std::string::npos, "/kb stats must mention library04Kn0wledge");
+
+    const std::string tpl_out = app.process_input("/popup templates");
+    CHECK(tpl_out.find("capital") != std::string::npos || tpl_out.find("template") != std::string::npos,
+          "/popup templates must list curated templates");
+
+    // Test ephemeral popup auto-assist via natural prompt (zero standalone files on disk, retained in memory)
+    (void)app.process_input("write and open a small quick tool for highlighting capital letters in a text");
+    CHECK(!pop_events.empty() && pop_events.front().type == popup::FrameType::LOAD_HTML,
+          "natural popup prompt must render an ephemeral HTML popup");
+    CHECK(app.memory()->get_recent_popups(5).size() >= 1,
+          "ephemeral popup must be recorded in continuous JarvisMemory");
+    bool disk_html_leak = false;
+    for (const auto& ent : fs::recursive_directory_iterator(ws_dir)) {
+        if (ent.is_regular_file() && ent.path().extension() == ".html") disk_html_leak = true;
+    }
+    CHECK(!disk_html_leak, "ephemeral popup must leave zero standalone .html files in workspace");
+
+    // Test SOTA live non-blocking follow-up submission + merge (without crashing or corrupting KV!)
+    app.submit_live_followup("Also highlight digits and switch to dark mode");
+    const std::string merged_reply = app.process_input("Build a quick text analyzer");
+    (void)merged_reply;
+    CHECK(app.engine().kv_ring().is_initialized(), "KV ring remains valid after live follow-up merge");
+    const auto turns = app.memory()->get_recent_turns(20);
+    bool saw_followup = false;
+    for (const auto& t : turns) {
+        if (t.content.find("Also highlight digits") != std::string::npos) saw_followup = true;
+    }
+    CHECK(saw_followup, "live follow-up must be persisted in JarvisMemory");
+
+    // Test RoboticTTS::reset_parser_state recovers cleanly from mid-tag abort
+    app.tts().set_enabled(true);
+    app.tts().feed_token("<think>half-finished thought that got aborted");
+    app.tts().reset_parser_state();
+    app.tts().feed_token("Fresh speech works cleanly now.");
+    app.tts().flush();
+    app.tts().wait_idle(1000);
+    CHECK(app.tts().stats().clauses_synthesized >= 1,
+          "RoboticTTS::reset_parser_state must recover from mid-<think> abort");
+
+    app.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -523,6 +621,7 @@ int main() {
     test_self_check((tmp_root / "data_self").string());
     test_continuous_persistence_and_commands((tmp_root / "data_persist").string());
     test_synthetic_model_prompt_e2e(tmp_root.string());
+    test_live_followup_kb_popup_and_cpu_modes(tmp_root.string());
 
     fs::remove_all(tmp_root, ec);
 

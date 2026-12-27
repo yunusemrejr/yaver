@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ml/dynamic_ml.hpp"
+#include "model/compute_pool.hpp"
 #include "model/kv_ring.hpp"
 #include "model/neural_engines.hpp"
 #include "model/quant_avx2.hpp"
@@ -45,6 +46,7 @@ struct EngineConfig {
     uint32_t sink_tokens_override = 0;   // 0 = use header.sink_tokens
     int num_threads = 6;                 // bounded <= 6 for Ryzen 5 7530U
     float loop_threshold = 0.5f;
+    CpuMode cpu_mode = CpuMode::BALANCED;
 };
 
 struct EngineTelemetry {
@@ -105,6 +107,8 @@ struct GenerateRequest {
     SamplingParams sampling;
     // Return false from callback to abort streaming generation cleanly.
     std::function<bool(std::string_view utf8_chunk, int32_t token_id)> on_token;
+    // Optional cooperative abort check polled before prefill, between prefill chunks, and during decode.
+    std::function<bool()> should_abort;
 };
 
 struct GenerateResult {
@@ -112,6 +116,7 @@ struct GenerateResult {
     std::vector<int32_t> generated_tokens;
     bool stopped_on_eos = false;
     bool aborted = false;
+    bool prefill_aborted = false;
     EngineTelemetry telemetry;
 };
 
@@ -150,6 +155,18 @@ public:
     const ml::DynamicMLManager& dynamic_ml() const noexcept { return dynamic_ml_; }
 
     void reset_context() noexcept;
+
+    void set_cpu_mode(CpuMode mode) noexcept {
+        cpu_mode_.store(mode, std::memory_order_release);
+    }
+    CpuMode cpu_mode() const noexcept {
+        return cpu_mode_.load(std::memory_order_acquire);
+    }
+
+    KvRingSnapshot snapshot_kv() const { return kv_ring_.snapshot_metadata(); }
+    bool rollback_kv(const KvRingSnapshot& snap) { return kv_ring_.rollback_to(snap); }
+
+    bool push_token_no_logits(int32_t token_id, int loop_depth = 1);
 
     static constexpr int kPrefillBatchSize = 16;
 
@@ -212,7 +229,7 @@ private:
     bool bind_backbone_tensors(std::string* err);
     void allocate_scratch();
     void compute_attention_single(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos,
-                                  float* q_buf, float* out_buf);
+                                  float* q_buf, float* out_buf, int num_threads);
     void run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos,
                    const ActiveLoraView& active_loras);
     void run_layer_batch(uint32_t layer_idx, uint32_t kv_slot, int64_t pos_start, int batch_size,
@@ -221,10 +238,13 @@ private:
                                           const ActiveLoraView& active_loras);
     const float* forward_tokens_batch_with_loras(const int32_t* token_ids, int batch_size,
                                                  int loop_depth, bool compute_last_logits,
-                                                 const ActiveLoraView& active_loras);
+                                                 const ActiveLoraView& active_loras,
+                                                 const std::function<bool()>* should_abort = nullptr,
+                                                 bool* aborted_out = nullptr);
 
     EngineState state_ = EngineState::UNLOADED;
     EngineConfig cfg_;
+    std::atomic<CpuMode> cpu_mode_{CpuMode::BALANCED};
     std::string last_error_;
     std::string metadata_json_;
 
@@ -258,6 +278,9 @@ private:
     std::vector<float> v_;
     std::vector<float> attn_out_;
     std::vector<float> attn_scores_;
+    std::vector<const uint16_t*> attn_k_ptrs_;
+    std::vector<const uint16_t*> attn_v_ptrs_;
+    std::vector<int> attn_k_pos_;
     std::vector<float> q_rot_;
     std::vector<float> k_rot_;
     std::vector<float> gate_;
@@ -291,6 +314,7 @@ private:
     std::vector<float> proj_tmp_batch_;
     std::vector<BlockQ8_0> x_q8_batch_;
     std::vector<BlockQ8_0> ffn_q8_batch_;
+    mutable std::vector<std::pair<float, int32_t>> sample_cand_;
 };
 
 } // namespace yaver

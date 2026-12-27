@@ -12,10 +12,6 @@
 #include <fstream>
 #include <numeric>
 
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
-
 namespace yaver::ml {
 namespace {
 
@@ -872,14 +868,10 @@ DynamicMLManager::DynamicMLManager()
     };
 }
 
-DynamicMLOutput DynamicMLManager::run_parallel(const DynamicMLInput& in, int num_threads) {
+DynamicMLOutput DynamicMLManager::run_parallel(const DynamicMLInput& in, int /*num_threads*/) {
     DynamicMLOutput out;
-    const int threads = yvr_clamp_threads(num_threads);
 
-    // Each plugin writes to strictly disjoint fields of `out`, so parallel execution is race-free.
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static, 1) num_threads(threads) if (threads > 1)
-#endif
+    // Run enabled plugins sequentially in microseconds without waking extra CPU cores.
     for (int i = 0; i < 6; ++i) {
         IDynamicMLPlugin* p = plugins_[static_cast<size_t>(i)];
         if (!p || !p->enabled()) continue;

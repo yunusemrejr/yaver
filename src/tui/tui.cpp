@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sstream>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -149,9 +150,9 @@ constexpr const char* kBgCode = "\x1b[48;2;22;28;36m";        // #161C24
 constexpr const char* kBgModal = "\x1b[48;2;20;27;36m";       // #141B24
 constexpr const char* kBgComposer = "\x1b[48;2;22;30;40m";    // #161E28
 
-constexpr std::array<const char*, 12> kSlashCommands = {
-    "/help", "/voice", "/loop", "/lora", "/ml", "/docs",
-    "/memory", "/sandbox", "/bridge", "/net", "/status", "/quit"
+constexpr std::array<const char*, 15> kSlashCommands = {
+    "/help", "/kb", "/popup", "/cpu", "/voice", "/loop", "/lora", "/ml",
+    "/docs", "/memory", "/sandbox", "/bridge", "/net", "/status", "/quit"
 };
 
 // Advance one UTF-8 character byte count (minimum 1)
@@ -379,10 +380,25 @@ void write_all_stdout(const char* data, size_t len) noexcept {
 
 } // namespace
 
-YaverTui::YaverTui() = default;
+YaverTui::YaverTui()
+    : last_anim_tp_(std::chrono::steady_clock::now()) {
+    wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+}
 
 YaverTui::~YaverTui() {
     stop();
+    if (wakeup_fd_ >= 0) {
+        ::close(wakeup_fd_);
+        wakeup_fd_ = -1;
+    }
+}
+
+void YaverTui::wake() noexcept {
+    if (wakeup_fd_ >= 0) {
+        const uint64_t one = 1;
+        const ssize_t r = ::write(wakeup_fd_, &one, sizeof(one));
+        (void)r;
+    }
 }
 
 int YaverTui::utf8_visual_width(std::string_view text) noexcept {
@@ -512,87 +528,160 @@ void YaverTui::stop() {
 }
 
 void YaverTui::set_telemetry(const TuiTelemetry& t) {
-    telemetry_ = t;
-    dirty_ = true;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        telemetry_ = t;
+    }
+    dirty_.store(true, std::memory_order_release);
+    wake();
+}
+
+TuiTelemetry YaverTui::telemetry() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return telemetry_;
 }
 
 void YaverTui::add_message(ChatMessage msg) {
-    messages_.push_back(std::move(msg));
-    if (scroll_offset_ == 0) {
-        // stay pinned to bottom
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        messages_.push_back(std::move(msg));
+        ++chat_rev_;
     }
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
+    wake();
 }
 
 void YaverTui::append_to_last_assistant(std::string_view delta) {
-    if (messages_.empty() || messages_.back().role != MessageRole::ASSISTANT) {
-        messages_.push_back({MessageRole::ASSISTANT, "YAVER", std::string(delta), {}, false, {}});
-    } else {
-        messages_.back().content.append(delta);
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (messages_.empty() || messages_.back().role != MessageRole::ASSISTANT) {
+            messages_.push_back({MessageRole::ASSISTANT, "YAVER", std::string(delta), {}, false, {}});
+        } else {
+            messages_.back().content.append(delta);
+        }
+        ++chat_rev_;
     }
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
+    wake();
 }
 
 void YaverTui::toggle_think_blocks() {
-    for (auto& m : messages_) {
-        if (m.role == MessageRole::THINK) m.collapsed = !m.collapsed;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        for (auto& m : messages_) {
+            if (m.role == MessageRole::THINK) m.collapsed = !m.collapsed;
+        }
+        ++chat_rev_;
     }
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
+    wake();
 }
 
 void YaverTui::clear_messages() {
-    messages_.clear();
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        messages_.clear();
+        ++chat_rev_;
+    }
     scroll_offset_ = 0;
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
+    wake();
 }
 
 void YaverTui::set_permission_request(const PermissionRequest& req) {
-    permission_ = req;
-    dirty_ = true;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        permission_ = req;
+    }
+    dirty_.store(true, std::memory_order_release);
+    wake();
 }
 
 void YaverTui::clear_permission_request() {
-    permission_ = {};
-    dirty_ = true;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        permission_ = {};
+    }
+    dirty_.store(true, std::memory_order_release);
+    wake();
+}
+
+PermissionRequest YaverTui::permission_request() const {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    return permission_;
 }
 
 void YaverTui::scroll_by(int delta_lines) noexcept {
     scroll_offset_ = std::clamp(scroll_offset_ + delta_lines, 0, last_chat_max_scroll_);
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
 }
 
 void YaverTui::set_input_text(std::string text) {
     input_buf_ = std::move(text);
     cursor_byte_ = input_buf_.size();
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
 }
 
 bool YaverTui::poll_once(int timeout_ms) {
-    if (!active_) return false;
-    const int clamped_ms = std::clamp(timeout_ms, 0, 200);
+    if (!active_.load(std::memory_order_acquire)) return false;
+    const int clamped_ms = std::clamp(timeout_ms, 0, 1000);
 
-    struct pollfd pfd{};
-    pfd.fd = STDIN_FILENO;
-    pfd.events = POLLIN;
-    const int pr = ::poll(&pfd, 1, clamped_ms);
-    if (pr > 0 && (pfd.revents & POLLIN)) {
-        char buf[256];
-        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
-        if (n > 0) handle_input_bytes(buf, static_cast<size_t>(n));
+    struct pollfd pfds[2]{};
+    nfds_t nfds = 1;
+    pfds[0].fd = STDIN_FILENO;
+    pfds[0].events = POLLIN;
+    if (wakeup_fd_ >= 0) {
+        pfds[1].fd = wakeup_fd_;
+        pfds[1].events = POLLIN;
+        nfds = 2;
+    }
+
+    const int pr = ::poll(pfds, nfds, clamped_ms);
+    if (pr > 0) {
+        if (pfds[0].revents & POLLIN) {
+            char buf[256];
+            const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+            if (n > 0) handle_input_bytes(buf, static_cast<size_t>(n));
+        }
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+            uint64_t drained = 0;
+            const ssize_t r = ::read(wakeup_fd_, &drained, sizeof(drained));
+            (void)r;
+        }
     }
 
     if (g_sigwinch) {
         g_sigwinch = 0;
-        dirty_ = true;
+        dirty_.store(true, std::memory_order_release);
     }
 
-    ++tick_;
-    render_now();
-    return active_;
+    // Adaptive mascot cadence: ~1.5 Hz gentle blink when idle, ~9 Hz only while active.
+    bool anim_ticked = false;
+    {
+        MascotState cur_state = MascotState::IDLE;
+        bool busy_anim = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            cur_state = permission_.active ? MascotState::PERMISSION_WAIT : telemetry_.mascot_state;
+            busy_anim = telemetry_.busy_streaming || telemetry_.voice_speaking;
+        }
+        const int cadence_ms = (cur_state == MascotState::IDLE && !busy_anim) ? 650 : 110;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_anim_tp_).count() >= cadence_ms) {
+            last_anim_tp_ = now;
+            ++tick_;
+            anim_ticked = true;
+        }
+    }
+
+    if (dirty_.load(std::memory_order_acquire) || anim_ticked) {
+        render_now();
+    }
+    return active_.load(std::memory_order_acquire);
 }
 
 void YaverTui::render_now() {
-    if (!active_) return;
+    if (!active_.load(std::memory_order_acquire)) return;
     int cols = 120, rows = 36;
     query_terminal_size(cols, rows);
     cols = std::max(24, cols);
@@ -610,7 +699,7 @@ void YaverTui::render_now() {
         last_rows_ = rows;
     }
 
-    // Differential per-row flush (zero flicker!)
+    // Differential per-row flush (zero flicker, zero redundant bytes!)
     for (int r = 0; r < rows && r < static_cast<int>(curr.size()); ++r) {
         const bool changed = (static_cast<size_t>(r) >= prev_rows_.size()) ||
                              (prev_rows_[static_cast<size_t>(r)] != curr[static_cast<size_t>(r)]);
@@ -623,15 +712,23 @@ void YaverTui::render_now() {
         }
     }
 
+    bool perm_active = false;
+    bool busy_streaming = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        perm_active = permission_.active;
+        busy_streaming = telemetry_.busy_streaming;
+    }
+
     // Position live cursor inside composer input line when no modal is open
-    if (!permission_.active && rows >= 6) {
+    if (!perm_active && rows >= 6 && !frame.empty()) {
         const std::string_view before_cursor(input_buf_.data(), std::min(cursor_byte_, input_buf_.size()));
-        const int prompt_w = 4; // "  ❯ "
+        const int prompt_w = busy_streaming ? 5 : 4; // " ⚡❯ " vs "  ❯ "
         const int cur_col = std::clamp(prompt_w + utf8_visual_width(before_cursor) + 1, 1, cols);
         char cpos[40];
         const int cn = std::snprintf(cpos, sizeof(cpos), "\x1b[%d;%dH\x1b[?25h", rows - 1, cur_col);
         if (cn > 0) frame.append(cpos, static_cast<size_t>(cn));
-    } else {
+    } else if (perm_active && !frame.empty()) {
         frame.append("\x1b[?25l");
     }
 
@@ -640,7 +737,7 @@ void YaverTui::render_now() {
     }
 
     prev_rows_ = std::move(curr);
-    dirty_ = false;
+    dirty_.store(false, std::memory_order_release);
 }
 
 void YaverTui::handle_input_bytes(const char* buf, size_t n) {
@@ -728,31 +825,32 @@ void YaverTui::handle_escape_seq(std::string_view seq) {
 }
 
 void YaverTui::handle_key_byte(unsigned char c) {
-    // Permission modal intercepts single-key decisions
-    if (permission_.active) {
+    // Permission modal intercepts single-key decisions (thread-safe snapshot)
+    bool modal_open = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        modal_open = permission_.active;
+    }
+    if (modal_open) {
         if (c == 'a' || c == 'A') {
-            permission_.active = false;
-            dirty_ = true;
+            clear_permission_request();
             if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(true);
             return;
         }
         if (c == 'd' || c == 'D' || c == 0x1b) {
-            permission_.active = false;
-            dirty_ = true;
+            clear_permission_request();
             if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
             return;
         }
         if (c == 0x03) { // Ctrl+C denies modal and interrupts cleanly
-            permission_.active = false;
-            dirty_ = true;
+            clear_permission_request();
             if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
             if (callbacks_.on_interrupt) callbacks_.on_interrupt();
             return;
         }
         if (c == 0x11) { // Ctrl+Q denies modal and quits cleanly
-            permission_.active = false;
-            active_ = false;
-            dirty_ = true;
+            clear_permission_request();
+            active_.store(false, std::memory_order_release);
             if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
             if (callbacks_.on_quit) callbacks_.on_quit();
             return;
@@ -761,22 +859,22 @@ void YaverTui::handle_key_byte(unsigned char c) {
     }
 
     switch (c) {
-        case 0x01: cursor_byte_ = 0; dirty_ = true; break;                        // Ctrl+A
-        case 0x05: cursor_byte_ = input_buf_.size(); dirty_ = true; break;        // Ctrl+E
-        case 0x15: input_buf_.erase(0, cursor_byte_); cursor_byte_ = 0; dirty_ = true; break; // Ctrl+U
-        case 0x0B: input_buf_.erase(cursor_byte_); dirty_ = true; break;          // Ctrl+K
+        case 0x01: cursor_byte_ = 0; dirty_.store(true, std::memory_order_release); break;                        // Ctrl+A
+        case 0x05: cursor_byte_ = input_buf_.size(); dirty_.store(true, std::memory_order_release); break;        // Ctrl+E
+        case 0x15: input_buf_.erase(0, cursor_byte_); cursor_byte_ = 0; dirty_.store(true, std::memory_order_release); break; // Ctrl+U
+        case 0x0B: input_buf_.erase(cursor_byte_); dirty_.store(true, std::memory_order_release); break;          // Ctrl+K
         case 0x17: delete_prev_word(); break;                                     // Ctrl+W
         case 0x03:                                                                // Ctrl+C
             if (!input_buf_.empty()) {
                 input_buf_.clear();
                 cursor_byte_ = 0;
-                dirty_ = true;
+                dirty_.store(true, std::memory_order_release);
             } else if (callbacks_.on_interrupt) {
                 callbacks_.on_interrupt();
             }
             break;
         case 0x11:                                                                // Ctrl+Q
-            active_ = false;
+            active_.store(false, std::memory_order_release);
             if (callbacks_.on_quit) callbacks_.on_quit();
             break;
         case 0x09: autocomplete_slash(); break;                                   // Tab
@@ -792,7 +890,7 @@ void YaverTui::handle_key_byte(unsigned char c) {
                 input_buf_.clear();
                 cursor_byte_ = 0;
                 scroll_offset_ = 0;
-                dirty_ = true;
+                dirty_.store(true, std::memory_order_release);
                 if (callbacks_.on_submit) callbacks_.on_submit(submitted);
             }
             break;
@@ -811,7 +909,8 @@ void YaverTui::handle_utf8_insert(std::string_view utf8_bytes) {
     if (cursor_byte_ > input_buf_.size()) cursor_byte_ = input_buf_.size();
     input_buf_.insert(cursor_byte_, utf8_bytes);
     cursor_byte_ += utf8_bytes.size();
-    dirty_ = true;
+    dirty_.store(true, std::memory_order_release);
+    if (callbacks_.on_input_change) callbacks_.on_input_change(input_buf_);
 }
 
 void YaverTui::move_cursor_left() {
@@ -893,27 +992,28 @@ void YaverTui::autocomplete_slash() {
     }
 }
 
-std::vector<std::string> YaverTui::build_header(int cols) const {
+std::vector<std::string> YaverTui::build_header(int cols, const TuiTelemetry& tel) const {
     std::vector<std::string> rows;
     rows.reserve(2);
 
     std::string badges;
-    badges += telemetry_.online
+    badges += tel.online
         ? std::string(kBgHeader) + kBold + kFgGreen + "[ONLINE]" + kReset
         : std::string(kBgHeader) + kFgAmber + "[OFFLINE]" + kReset;
     badges += " ";
-    badges += telemetry_.voice_enabled
+    badges += tel.voice_enabled
         ? std::string(kBgHeader) + kFgGreenSoft + "[VOICE ON]" + kReset
         : std::string(kBgHeader) + kFgMuted + "[VOICE OFF]" + kReset;
     badges += " ";
-    badges += (telemetry_.loop_pass >= 2)
+    badges += (tel.loop_pass >= 2)
         ? std::string(kBgHeader) + kBold + kFgPink + "[LOOP L2]" + kReset
         : std::string(kBgHeader) + kFgCyan + "[LOOP L1]" + kReset;
 
-    char mem_tok[64];
-    std::snprintf(mem_tok, sizeof(mem_tok), " [MEM %llu turns] [%.1f tok/s]",
-                  static_cast<unsigned long long>(telemetry_.total_turns),
-                  static_cast<double>(telemetry_.tokens_per_sec));
+    char mem_tok[80];
+    std::snprintf(mem_tok, sizeof(mem_tok), " [CPU:%s] [MEM %llu] [%.1f t/s]",
+                  tel.cpu_mode.empty() ? "bal" : tel.cpu_mode.c_str(),
+                  static_cast<unsigned long long>(tel.total_turns),
+                  static_cast<double>(tel.tokens_per_sec));
     badges += std::string(kBgHeader) + kFgMuted + mem_tok + kReset;
 
     std::string left = std::string(kBgHeader) + " " + kBold + kFgGreen + "YAVER" + kReset;
@@ -947,7 +1047,7 @@ std::vector<std::string> YaverTui::build_header(int cols) const {
     return rows;
 }
 
-std::vector<std::string> YaverTui::build_hud_rail(int inner_h) const {
+std::vector<std::string> YaverTui::build_hud_rail(int inner_h, const TuiTelemetry& tel, bool perm_active) const {
     constexpr int W = kHudWidth;     // 30 total columns
     constexpr int IW = W - 2;        // 28 inner columns
     std::vector<std::string> out;
@@ -971,12 +1071,22 @@ std::vector<std::string> YaverTui::build_hud_rail(int inner_h) const {
     out.push_back(pad_or_clip_ansi(std::string(kFgBorder) + "┌─" + kFgPink + kBold + "MASCOT" +
                                    kReset + kFgBorder + repeat_str("─", IW - 8) + "─┐" + kReset, W));
 
-    // 1. Animated 24x24 One-Eyed Punk Alien Mascot (12 rows)
-    const MascotState effective_state = permission_.active
+    // 1. Animated 24x24 One-Eyed Punk Alien Mascot (12 rows, frame-cached!)
+    const MascotState effective_state = perm_active
         ? MascotState::PERMISSION_WAIT
-        : telemetry_.mascot_state;
-    const auto mascot_rows = MascotRenderer::render_frame(tick_, telemetry_.voice_level, effective_state);
-    for (const auto& mr : mascot_rows) {
+        : tel.mascot_state;
+    const float vlevel = tel.voice_speaking ? tel.voice_level : 0.0f;
+    const int vbucket = static_cast<int>(std::lround(std::clamp(vlevel, 0.0f, 1.0f) * 8.0f));
+    if (cached_mascot_rows_.empty() ||
+        cached_mascot_tick_ != tick_ ||
+        cached_mascot_state_ != effective_state ||
+        cached_mascot_voice_bucket_ != vbucket) {
+        cached_mascot_rows_ = MascotRenderer::render_frame(tick_, vlevel, effective_state);
+        cached_mascot_tick_ = tick_;
+        cached_mascot_state_ = effective_state;
+        cached_mascot_voice_bucket_ = vbucket;
+    }
+    for (const auto& mr : cached_mascot_rows_) {
         box_row(std::string("  ") + mr + "  ");
     }
 
@@ -989,8 +1099,7 @@ std::vector<std::string> YaverTui::build_hud_rail(int inner_h) const {
     else if (effective_state == MascotState::SPEAKING) cap_col = kFgOrange;
     box_row(std::string(" ") + cap_col + kBold + std::string(cap) + kReset);
 
-    const std::string voice_bar = render_bar(telemetry_.voice_speaking ? telemetry_.voice_level : 0.0f,
-                                             16, kFgOrange, kFgBorder);
+    const std::string voice_bar = render_bar(vlevel, 16, kFgOrange, kFgBorder);
     box_row(std::string(" ") + kFgMuted + "VOX " + kReset + voice_bar);
 
     // 2. Dynamic LoRA Mix (4 horizontal truecolor bars)
@@ -998,7 +1107,7 @@ std::vector<std::string> YaverTui::build_hud_rail(int inner_h) const {
     static constexpr std::array<const char*, 4> kLoraLabels = {"tools ", "code  ", "tr-en ", "verify"};
     static constexpr std::array<const char*, 4> kLoraCols = {kFgCyan, kFgGreen, kFgPink, kFgOrange};
     for (size_t i = 0; i < 4; ++i) {
-        const float w = std::clamp(telemetry_.lora_weights[i], 0.0f, 1.0f);
+        const float w = std::clamp(tel.lora_weights[i], 0.0f, 1.0f);
         char pct[16];
         std::snprintf(pct, sizeof(pct), "%3d%%", static_cast<int>(std::lround(w * 100.0f)));
         box_row(std::string(" ") + kFgText + kLoraLabels[i] + " " +
@@ -1009,8 +1118,8 @@ std::vector<std::string> YaverTui::build_hud_rail(int inner_h) const {
     divider("DYNAMIC ML", kFgGreenSoft);
     for (size_t i = 0; i < 6; i += 2) {
         auto cell = [&](size_t idx) {
-            const bool on = telemetry_.ml_plugin_active[idx];
-            std::string name = telemetry_.ml_plugin_names[idx];
+            const bool on = tel.ml_plugin_active[idx];
+            std::string name = tel.ml_plugin_names[idx];
             if (name.size() > 10) name.resize(10);
             while (name.size() < 10) name.push_back(' ');
             return std::string(on ? kFgGreen : kFgMuted) + (on ? "●" : "○") + " " +
@@ -1019,34 +1128,40 @@ std::vector<std::string> YaverTui::build_hud_rail(int inner_h) const {
         box_row(std::string(" ") + cell(i) + " " + cell(i + 1));
     }
     char chaos_txt[24];
-    std::snprintf(chaos_txt, sizeof(chaos_txt), "%.2f", static_cast<double>(telemetry_.chaos_score));
-    const char* chaos_col = (telemetry_.chaos_score > 0.7f) ? kFgRed :
-                            (telemetry_.chaos_score > 0.4f ? kFgAmber : kFgGreen);
-    box_row(std::string(" ") + kFgMuted + "chaos " + render_bar(telemetry_.chaos_score, 14, chaos_col, kFgBorder) +
+    std::snprintf(chaos_txt, sizeof(chaos_txt), "%.2f", static_cast<double>(tel.chaos_score));
+    const char* chaos_col = (tel.chaos_score > 0.7f) ? kFgRed :
+                            (tel.chaos_score > 0.4f ? kFgAmber : kFgGreen);
+    box_row(std::string(" ") + kFgMuted + "chaos " + render_bar(tel.chaos_score, 14, chaos_col, kFgBorder) +
             " " + chaos_col + chaos_txt + kReset);
 
-    // 4. Continuous Context & Neural Engines
+    // 4. Continuous Context & Knowledge / Popups
     divider("CONTEXT", kFgOrange);
-    const float kv_frac = (telemetry_.kv_cap > 0)
-        ? std::clamp(static_cast<float>(telemetry_.kv_used) / static_cast<float>(telemetry_.kv_cap), 0.0f, 1.0f)
+    const float kv_frac = (tel.kv_cap > 0)
+        ? std::clamp(static_cast<float>(tel.kv_used) / static_cast<float>(tel.kv_cap), 0.0f, 1.0f)
         : 0.0f;
     char kv_line[40];
     std::snprintf(kv_line, sizeof(kv_line), " KV %u/%u +%u",
-                  telemetry_.kv_used, telemetry_.kv_cap, telemetry_.kv_sinks);
+                  tel.kv_used, tel.kv_cap, tel.kv_sinks);
     box_row(std::string(kFgText) + kv_line + kReset);
     box_row(std::string(" ") + render_bar(kv_frac, IW - 2, kFgCyan, kFgBorder));
 
     char stats1[48];
     std::snprintf(stats1, sizeof(stats1), " turns:%llu  T:%.2f p:%.2f",
-                  static_cast<unsigned long long>(telemetry_.total_turns),
-                  static_cast<double>(telemetry_.temperature),
-                  static_cast<double>(telemetry_.top_p));
+                  static_cast<unsigned long long>(tel.total_turns),
+                  static_cast<double>(tel.temperature),
+                  static_cast<double>(tel.top_p));
     box_row(std::string(kFgMuted) + stats1 + kReset);
 
     char stats2[48];
-    std::snprintf(stats2, sizeof(stats2), " sbx:%u brg:%u docs:%u",
-                  telemetry_.sandbox_files, telemetry_.bridged_files, telemetry_.living_docs);
+    std::snprintf(stats2, sizeof(stats2), " kb:%u pop:%u bg:%llu",
+                  tel.kb_docs, tel.open_popups,
+                  static_cast<unsigned long long>(tel.bg_ml_ticks));
     box_row(std::string(kFgMuted) + stats2 + kReset);
+
+    char stats3[48];
+    std::snprintf(stats3, sizeof(stats3), " sbx:%u brg:%u docs:%u",
+                  tel.sandbox_files, tel.bridged_files, tel.living_docs);
+    box_row(std::string(kFgMuted) + stats3 + kReset);
 
     // Fit strictly to inner_h with clean bottom border
     if (inner_h <= 1) {
@@ -1063,7 +1178,16 @@ std::vector<std::string> YaverTui::build_hud_rail(int inner_h) const {
     return out;
 }
 
-std::vector<std::string> YaverTui::build_chat_lines(int width) const {
+const std::vector<std::string>& YaverTui::get_cached_chat_lines_locked(int width) const {
+    if (cached_chat_rev_ != chat_rev_ || cached_chat_width_ != width) {
+        cached_chat_lines_ = build_chat_lines_locked(width);
+        cached_chat_rev_ = chat_rev_;
+        cached_chat_width_ = width;
+    }
+    return cached_chat_lines_;
+}
+
+std::vector<std::string> YaverTui::build_chat_lines_locked(int width) const {
     std::vector<std::string> lines;
     const int content_w = std::max(8, width - 4);
 
@@ -1210,21 +1334,41 @@ std::vector<std::string> YaverTui::build_chat_lines(int width) const {
                 }
                 break;
             }
+            case MessageRole::LIVE_MERGE: {
+                const std::string hdr = std::string(kFgPink) + "↳ " + kBold +
+                    (msg.title.empty() ? "LIVE FOLLOW-UP MERGED" : msg.title) + kReset +
+                    (msg.timestamp.empty() ? "" : std::string("  ") + kFgMuted + msg.timestamp + kReset);
+                lines.push_back(pad_or_clip_ansi(hdr, width));
+                for (const auto& wl : wrap_utf8(msg.content, content_w)) {
+                    lines.push_back(pad_or_clip_ansi(
+                        std::string(kFgPink) + "↳ " + kFgCyan + wl + kReset, width));
+                }
+                lines.push_back(pad_or_clip_ansi("", width));
+                break;
+            }
         }
     }
     return lines;
 }
 
-std::vector<std::string> YaverTui::build_composer(int cols) const {
+std::vector<std::string> YaverTui::build_composer(int cols, const TuiTelemetry& tel) const {
     std::vector<std::string> rows;
     rows.reserve(3);
 
-    // Top separator line
-    rows.push_back(pad_or_clip_ansi(
-        std::string(kFgBorder) + repeat_str("─", cols) + kReset, cols));
+    // Top separator line (shows live merge readiness while streaming!)
+    if (tel.busy_streaming) {
+        const std::string live_lbl = " ⚡ LIVE STEERING READY — type follow-up & Enter to merge directly into active task ";
+        const int lw = utf8_visual_width(live_lbl);
+        const int rem = std::max(0, cols - lw);
+        rows.push_back(pad_or_clip_ansi(
+            std::string(kFgPink) + kBold + live_lbl + kReset + kFgBorder + repeat_str("─", rem) + kReset, cols));
+    } else {
+        rows.push_back(pad_or_clip_ansi(
+            std::string(kFgBorder) + repeat_str("─", cols) + kReset, cols));
+    }
 
     // Active input line (UTF-8 safe display slice around cursor)
-    const int max_input_w = std::max(8, cols - 6);
+    const int max_input_w = std::max(8, cols - 7);
     std::string_view display_input = input_buf_;
     if (utf8_visual_width(display_input) > max_input_w) {
         // Show tail ending near cursor
@@ -1243,7 +1387,10 @@ std::vector<std::string> YaverTui::build_composer(int cols) const {
         display_input = std::string_view(input_buf_.data() + start, end - start);
     }
 
-    const std::string prompt_line = std::string(kBgComposer) + " " + kBold + kFgGreen + "❯ " +
+    const std::string prompt_glyph = tel.busy_streaming
+        ? (std::string(kBold) + kFgPink + "⚡❯ ")
+        : (std::string(kBold) + kFgGreen + "❯ ");
+    const std::string prompt_line = std::string(kBgComposer) + " " + prompt_glyph +
                                     kReset + kBgComposer + kFgText + std::string(display_input) + kReset;
     rows.push_back(pad_or_clip_ansi(prompt_line, cols));
 
@@ -1260,14 +1407,15 @@ std::vector<std::string> YaverTui::build_composer(int cols) const {
     return rows;
 }
 
-void YaverTui::overlay_permission_modal(std::vector<std::string>& frame, int cols, int rows) const {
-    if (!permission_.active || cols < 24 || rows < 10) return;
+void YaverTui::overlay_permission_modal(std::vector<std::string>& frame, int cols, int rows,
+                                        const PermissionRequest& perm) const {
+    if (!perm.active || cols < 24 || rows < 10) return;
 
     const int modal_w = std::min(cols - 4, 72);
     const int inner_w = modal_w - 4;
     std::vector<std::string> box;
 
-    const std::string title = " PERMISSION REQUIRED · " + permission_.action_type + " ";
+    const std::string title = " PERMISSION REQUIRED · " + perm.action_type + " ";
     const int td = std::max(0, modal_w - 2 - utf8_visual_width(title) - 1);
     box.push_back(pad_or_clip_ansi(
         std::string(kBgModal) + kBold + kFgAmber + "┏━" + title + repeat_str("━", td) + "┓" + kReset, modal_w));
@@ -1279,12 +1427,12 @@ void YaverTui::overlay_permission_modal(std::vector<std::string>& frame, int col
             kBgModal + kFgAmber + " ┃" + kReset, modal_w));
     };
 
-    mrow(std::string(kBgModal) + kFgMuted + "Target: " + kFgText + kBold + permission_.target_path);
+    mrow(std::string(kBgModal) + kFgMuted + "Target: " + kFgText + kBold + perm.target_path);
     mrow(std::string(kBgModal) + kFgBorder + repeat_str("─", inner_w));
 
     const int max_prev_lines = std::max(2, std::min(10, rows - 10));
     int shown = 0;
-    for (std::string_view pl : split_lines(permission_.preview)) {
+    for (std::string_view pl : split_lines(perm.preview)) {
         if (shown >= max_prev_lines) {
             mrow(std::string(kBgModal) + kFgMuted + "... (preview truncated)");
             break;
@@ -1327,23 +1475,41 @@ std::vector<std::string> YaverTui::render_lines(int cols, int rows) const {
     cols = std::max(20, cols);
     rows = std::max(6, rows);
 
-    const std::vector<std::string> header = build_header(cols);
-    const std::vector<std::string> composer = build_composer(cols);
-    const int body_h = std::max(1, rows - static_cast<int>(header.size()) - static_cast<int>(composer.size()));
+    TuiTelemetry tel;
+    PermissionRequest perm;
+    std::vector<std::string> visible_chat;
+    int total_chat = 0;
+    int start_idx = 0;
 
     const bool show_hud = hud_visible_ && (cols >= kHudMinWidth);
     const int chat_w = show_hud ? std::max(20, cols - kHudWidth - 1) : cols;
+    const int body_h = std::max(1, rows - 5); // 2 header + 3 composer
 
-    // Build scrollable chat viewport
-    const std::vector<std::string> all_chat = build_chat_lines(chat_w);
-    const int total_chat = static_cast<int>(all_chat.size());
-    const int max_scroll = std::max(0, total_chat - body_h);
-    last_chat_max_scroll_ = max_scroll;
-    const int eff_scroll = std::clamp(scroll_offset_, 0, max_scroll);
-    const int end_idx = total_chat - eff_scroll;
-    const int start_idx = std::max(0, end_idx - body_h);
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        tel = telemetry_;
+        perm = permission_;
+        const auto& all_chat = get_cached_chat_lines_locked(chat_w);
+        total_chat = static_cast<int>(all_chat.size());
+        const int max_scroll = std::max(0, total_chat - body_h);
+        last_chat_max_scroll_ = max_scroll;
+        const int eff_scroll = std::clamp(scroll_offset_, 0, max_scroll);
+        const int end_idx = total_chat - eff_scroll;
+        start_idx = std::max(0, end_idx - body_h);
+        visible_chat.reserve(static_cast<size_t>(body_h));
+        for (int r = 0; r < body_h; ++r) {
+            const int ci = start_idx + r;
+            if (ci >= 0 && ci < total_chat) {
+                visible_chat.push_back(all_chat[static_cast<size_t>(ci)]);
+            } else {
+                visible_chat.push_back(pad_or_clip_ansi("", chat_w));
+            }
+        }
+    }
 
-    std::vector<std::string> hud = show_hud ? build_hud_rail(body_h) : std::vector<std::string>{};
+    const std::vector<std::string> header = build_header(cols, tel);
+    const std::vector<std::string> composer = build_composer(cols, tel);
+    std::vector<std::string> hud = show_hud ? build_hud_rail(body_h, tel, perm.active) : std::vector<std::string>{};
 
     std::vector<std::string> frame;
     frame.reserve(static_cast<size_t>(rows));
@@ -1351,10 +1517,7 @@ std::vector<std::string> YaverTui::render_lines(int cols, int rows) const {
     for (const auto& h : header) frame.push_back(h);
 
     for (int r = 0; r < body_h; ++r) {
-        const int ci = start_idx + r;
-        const std::string chat_ln = (ci >= 0 && ci < total_chat)
-            ? all_chat[static_cast<size_t>(ci)]
-            : pad_or_clip_ansi("", chat_w);
+        const std::string& chat_ln = visible_chat[static_cast<size_t>(r)];
         if (show_hud) {
             const std::string hud_ln = (r < static_cast<int>(hud.size()))
                 ? hud[static_cast<size_t>(r)]
@@ -1371,8 +1534,8 @@ std::vector<std::string> YaverTui::render_lines(int cols, int rows) const {
     while (static_cast<int>(frame.size()) < rows) frame.push_back(pad_or_clip_ansi("", cols));
     if (static_cast<int>(frame.size()) > rows) frame.resize(static_cast<size_t>(rows));
 
-    if (permission_.active) {
-        overlay_permission_modal(frame, cols, rows);
+    if (perm.active) {
+        overlay_permission_modal(frame, cols, rows, perm);
     }
 
     return frame;

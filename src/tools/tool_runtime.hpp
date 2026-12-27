@@ -1,6 +1,9 @@
 #pragma once
 
+#include "knowledge/library04k.hpp"
+#include "knowledge/popup_templates.hpp"
 #include "memory/jarvis_memory.hpp"
+#include "popup/popup_manager.hpp"
 #include "tools/connectivity.hpp"
 #include "tools/mini_json.hpp"
 
@@ -58,12 +61,15 @@ struct ToolRuntimeConfig {
     std::string data_dir; // defaults to memory->data_dir() or JarvisMemory::default_data_dir()
     memory::JarvisMemory* memory = nullptr;
     const ConnectivityMonitor* connectivity = nullptr;
+    const knowledge::Library04K* knowledge = nullptr;
+    const knowledge::PopupTemplateEngine* popup_templates = nullptr;
+    popup::PopupManager* popups = nullptr;
     PermissionCallback permission_cb;
 };
 
 class ToolRuntime {
 public:
-    static constexpr size_t kToolCount = 19;
+    static constexpr size_t kToolCount = 24;
     static const std::array<std::string_view, kToolCount>& tool_names() noexcept;
 
     explicit ToolRuntime(ToolRuntimeConfig cfg);
@@ -111,6 +117,11 @@ private:
     ToolResult tool_doc_read(const json::Value& args);
     ToolResult tool_doc_append(const json::Value& args);
     ToolResult tool_doc_list(const json::Value& args);
+    ToolResult tool_knowledge_search(const json::Value& args);
+    ToolResult tool_knowledge_read(const json::Value& args);
+    ToolResult tool_popup_open(const json::Value& args);
+    ToolResult tool_popup_update(const json::Value& args);
+    ToolResult tool_popup_list(const json::Value& args);
 
     std::string resolve_path(std::string_view p) const;
     bool request_permission(const PermissionRequest& req) const;
@@ -132,6 +143,9 @@ private:
     std::string manifest_path_;
     memory::JarvisMemory* memory_ = nullptr;
     const ConnectivityMonitor* connectivity_ = nullptr;
+    const knowledge::Library04K* knowledge_ = nullptr;
+    const knowledge::PopupTemplateEngine* popup_templates_ = nullptr;
+    popup::PopupManager* popups_ = nullptr;
     mutable std::mutex perm_mu_;
     PermissionCallback permission_cb_;
     mutable std::mutex bridge_mu_;

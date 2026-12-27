@@ -32,22 +32,13 @@ python3 tools/verify_parity.py --yvr "${YVR_FILE}" --loras-dir "${LORAS_DIR}"
 test -f "${BUNDLE_DIR}/README.md" && test -f "${BUNDLE_DIR}/LICENSE" && test -f "${BUNDLE_DIR}/NOTICE"
 
 # 4. Dry-run Hugging Face staging/upload (inspect file list, sizes, and card metadata)
-python3 tools/release_yaver.py --bundle "${BUNDLE_DIR}" --repo "${MODEL_ID}" --target hf --dry-run
+python3 tools/release_yaver.py --artifacts-dir "${BUNDLE_DIR}" --repo "${MODEL_ID}" --target hf
 
 # 5. Publish to Hugging Face (after dry-run review)
-python3 tools/release_yaver.py --bundle "${BUNDLE_DIR}" --repo "${MODEL_ID}" --target hf
+python3 tools/release_yaver.py --artifacts-dir "${BUNDLE_DIR}" --repo "${MODEL_ID}" --target hf --publish
 
-# 6. Mirror the exact verified bundle + SHA256SUMS.txt to ModelScope
-uv run --no-project --with modelscope python -c "
-from modelscope.hub.api import HubApi
-api = HubApi()
-api.login()  # uses MODELSCOPE_API_TOKEN env var
-api.upload_folder(
-    repo_id='${MODEL_ID}',
-    folder_path='${BUNDLE_DIR}',
-    commit_message='Release YAVER-Looped-3B-Q4-DynamicML-DynamicLoRA-ContinuousContext',
-)
-"
+# 6. Mirror the exact verified bundle + SHA256SUMS.txt + library04Kn0wledge.ykb to ModelScope
+uv run --no-project --with modelscope python3 tools/release_yaver.py --artifacts-dir "${BUNDLE_DIR}" --repo "${MODEL_ID}" --target modelscope --publish
 ```
 
 ---

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -40,6 +41,16 @@ struct MemoryHit {
     double score = 0.0;
     double bm25_score = 0.0;
     double cosine_score = 0.0;
+};
+
+struct PopupRecord {
+    int64_t id = 0;
+    int64_t ts = 0;
+    std::string title;
+    std::string template_id;
+    std::string prompt;
+    std::string html_code;
+    std::string saved_path; // empty for ephemeral popups not saved to disk
 };
 
 // Single Continuous Entity ("Jarvis") memory store.
@@ -101,6 +112,15 @@ public:
     std::vector<TurnRecord> get_recent_turns(size_t limit = 10) const;
     std::vector<FactRecord> get_facts(size_t limit = 50) const;
 
+    // Ephemeral HTML popup history: preserves what YAVER generated and the code
+    // in continuous Jarvis memory even after the temporary popup closes.
+    int64_t record_popup_history(std::string_view title,
+                                 std::string_view template_id,
+                                 std::string_view prompt,
+                                 std::string_view html_code,
+                                 std::string_view saved_path = "");
+    std::vector<PopupRecord> get_recent_popups(size_t limit = 20) const;
+
     // Continuous entity_state key/value store.
     std::string get_state(std::string_view key, std::string_view default_val = "") const;
     bool set_state(std::string_view key, std::string_view value);
@@ -112,9 +132,12 @@ public:
     uint64_t kv_cursor() const;
     bool set_kv_cursor(uint64_t cursor);
     std::string bandit_state_path() const;
+    std::string bg_ml_state_path() const;
+    std::string reranker_state_path() const;
 
     // Living Markdown knowledge docs (never deletes, strictly sandboxed to docs_dir_).
     std::vector<std::string> doc_list() const;
+    uint32_t doc_count_fast() const noexcept;
     bool doc_read(std::string_view name, std::string& out_content, std::string* err = nullptr) const;
     bool doc_append(std::string_view name, std::string_view text, std::string* err = nullptr);
 
@@ -156,6 +179,9 @@ private:
     std::string last_error_;
     mutable std::mutex mu_;
     sqlite3* db_ = nullptr;
+    mutable std::atomic<int64_t> cached_lifetime_turns_{-1};
+    mutable std::atomic<uint32_t> cached_doc_count_{0};
+    mutable std::atomic<bool> cached_doc_count_valid_{false};
 };
 
 } // namespace yaver::memory

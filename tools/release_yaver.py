@@ -347,6 +347,21 @@ def collect_artifacts(artifacts_dir: Path) -> tuple[list[tuple[str, Path]], dict
                 _read_json_strict(resolved)
             add_item(f"hf_bundle/{rel.as_posix()}", resolved, MAX_AUX_BYTES)
 
+    # 5. Compressed offline knowledge library (library04Kn0wledge.ykb, optional)
+    kb_candidates = [
+        artifacts_dir / "data" / "library04Kn0wledge.ykb",
+        artifacts_dir / "library04Kn0wledge.ykb",
+        ROOT / "data" / "library04Kn0wledge.ykb",
+    ]
+    for kb_path in kb_candidates:
+        if kb_path.is_file():
+            resolved_kb = kb_path.resolve()
+            size = resolved_kb.stat().st_size
+            if 0 < size <= MAX_AUX_BYTES and "data/library04Kn0wledge.ykb" not in seen:
+                plan.append(("data/library04Kn0wledge.ykb", resolved_kb))
+                seen.add("data/library04Kn0wledge.ykb")
+            break
+
     plan.sort(key=lambda item: item[0])
     return plan, metrics_data, warnings
 

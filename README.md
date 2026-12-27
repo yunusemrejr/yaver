@@ -6,7 +6,7 @@
 
 **Yunus's Agent for Verification, Execution and Research**
 
-YAVER is an offline-first, single-entity local AI agent written in pure C++20 for Linux. It pairs a custom zero-copy `mmap` AVX2/FMA/F16C inference runtime with a looped 3B Transformer (`YAVER-Looped-3B-Q4-DynamicML-DynamicLoRA-ContinuousContext`), three built-in neural metacognitive engines, six parallel DynamicML plugins, four dynamically mixed `.ylora` adapters, continuous SQLite/FTS5 + Markdown memory, a 19-tool sandboxed runtime with a hard delete-blocking shield, a pure C++ robotic English streaming TTS synthesizer, and a 24-bit TrueColor animated TUI.
+YAVER is an offline-first, single-entity local AI agent written in pure C++20 for Linux. It pairs a custom zero-copy `mmap` AVX2/FMA/F16C inference runtime (zero-OpenMP hybrid short-spin/futex `ComputePool` + fused QKV/Gate+Up+SiLU kernels) with a looped 3B Transformer (`YAVER-Looped-3B-Q4-DynamicML-DynamicLoRA-ContinuousContext`), three built-in neural metacognitive engines, six DynamicML plugins, four dynamically mixed `.ylora` adapters, the ultra-compact **`library04Kn0wledge`** offline knowledge & template archive (`12.96 MB` LZMA2 + BM25F + distilled 96-d INT8 AVX2 semantic encoder + online reranker MLP + always-on self-healing evolving `BackgroundMLSupervisor`), ephemeral WebKitGTK 4.1 rendered HTML popups (zero standalone files on disk unless asked to save), SOTA non-blocking live follow-up message merging in the TUI, continuous SQLite/FTS5 + Markdown memory, a 24-tool sandboxed runtime with a hard delete-blocking shield, a pure C++ robotic English streaming TTS synthesizer, and an event-driven 0%-idle-CPU 24-bit TrueColor animated TUI.
 
 - **GitHub:** https://github.com/yunusemrejr/yaver
 - **Project Page:** https://www.yunusemrevurgun.com/yaver
@@ -89,9 +89,9 @@ TUI mascot states: `IDLE`, `THINKING`, `LOOPING_L2`, `SPEAKING`, `TOOL_EXEC`, `P
 
 ## Subsystems
 
-### 19 Sandboxed Tools (`src/tools/tool_runtime.hpp`)
+### 24 Sandboxed Tools (`src/tools/tool_runtime.hpp`)
 
-Tool calls are parsed from `<tool_call>{"name":"...","arguments":{...}}</tool_call>` blocks outside `<think>...</think>` spans (max 6 tool hops per turn).
+Tool calls are parsed from `<tool_call>{"name":"...","arguments":{...}}</tool_call>` blocks outside `<think>...</think>` spans (max 6 tool hops per turn, extended smoothly on live follow-up merges).
 
 | # | Tool | Purpose | Gate / Connectivity |
 |---|---|---|---|
@@ -114,6 +114,31 @@ Tool calls are parsed from `<tool_call>{"name":"...","arguments":{...}}</tool_ca
 | 17 | `doc_read` | Read one of the 7 living Markdown docs | Read-only (sandboxed to `docs_dir`) |
 | 18 | `doc_append` | Append entry to one of the 7 living Markdown docs | Permission modal (never deletes) |
 | 19 | `doc_list` | List living Markdown docs in `<data_dir>/docs/` | Read-only |
+| 20 | `knowledge_search` | Hybrid BM25F + distilled 96-d INT8 AVX2 semantic + online MLP rerank over `library04Kn0wledge` | Read-only (`mmap` `.ykb`) |
+| 21 | `knowledge_read` | Decompress and read a `library04Kn0wledge` entry/skill/component/template on demand | Read-only (CRC32-checked LZMA2) |
+| 22 | `popup_open` | Render an ephemeral interactive HTML/CSS/JS popup window (WebKitGTK 4.1) from custom code or templates | Ephemeral RAM-only (0 disk files; saved in Jarvis memory) |
+| 23 | `popup_update` | Live-patch an open popup (`EVAL_JS` without losing input state, or `LOAD_HTML` reload) | Ephemeral RAM-only |
+| 24 | `popup_list` | List currently open ephemeral popups and recent Jarvis popup history | Read-only |
+
+### `library04Kn0wledge` & Always-On Background ML (`src/knowledge/`, `data/library04Kn0wledge.ykb`)
+
+A single `12.96 MB` immutable `mmap`-able binary archive (`L04K` v1, ~68× smaller than the raw source folders) packing **4,920 unified entries** (`2,534` `yunwiki` entries, `440` deduplicated portable `yunskills`, `1,653` `yuncomponents`, and `293` interactive HTML templates + curated micro-tool generators) in 193 CRC32-checked XZ/LZMA2 blocks, indexed with:
+
+- **`KnowledgeSemanticEncoder`**: Distilled 96-d INT8 AVX2 bi-encoder (`860.6 KB`, **86.33% held-out Recall@10 before BM25F**) trained via SVD + Dual Ridge without retraining the 3B LLM.
+- **`KnowledgeRerankerMLP`**: Online-learning `12 -> 16 SiLU -> 1` residual cross-reranker with gradient clipping, L2 decay, NaN/Inf self-healing rollback, and JSON persistence.
+- **`QueryIntentRouter` & `PopupTemplateEngine`**: Sub-20 µs intent router + curated micro-tool and `library04Kn0wledge` HTML/CSS/JS template synthesizer (capital-letter highlighter, regex lab, JSON/CSV explorer, diff viewer, OKLCH color/contrast lab, calculator, timer, chart/SVG/markdown pads, plus live `EVAL_JS` patch generation).
+- **`BackgroundMLSupervisor`**: Always-on `SCHED_IDLE` / condvar-parked thread (`0.00%` idle CPU, `<0.3%` active burst) publishing lock-free `std::atomic<std::shared_ptr<const BgMlSnapshot>>` updates for speculative typing prefetch, CUSUM + Page-Hinkley drift detection, NaN/collapse self-healing rollback, and shadow-candidate evolutionary hyperparameter tuning.
+
+### Ephemeral Rendered HTML Popups (`src/popup/`, `build/yaver-popup`)
+
+- **48 KB** pure C++20 GTK3 + WebKitGTK 4.1 helper using `webkit_web_context_new_ephemeral()` (zero disk cache, cookies, IndexedDB, localStorage, or favicon files written to disk).
+- Framed anonymous-pipe IPC (`LOAD_HTML`, live `EVAL_JS`, `CLOSE`) with strict intersecting offline CSP and `about:blank`-only top-level navigation lockdown.
+- Stays open until closed; vanishes completely from RAM on close with **zero standalone files left on disk** unless the user explicitly asks to save (gated by the Permission Modal), while `JarvisMemory` preserves the full generated HTML code and metadata in `popup_history`.
+
+### SOTA Non-Blocking Live Follow-Up Merging (`src/app/yaver_app.cpp`)
+
+- Turns execute on a dedicated worker thread while the main TUI thread remains responsive via `eventfd` wakeup.
+- Typing and submitting while YAVER is actively thinking, decoding, or calling tools **does not passively queue** behind turn completion: instant read-only slash commands (`/status`, `/kb`, `/popup list`, `/cpu`, `/hud`, `/voice`) run immediately, while follow-up messages merge live into the active task via `LiveSteeringChannel` (preserving completed tool outputs, live-patching open popups via `EVAL_JS`, rolling back only partial/unclosed `<tool_call>` or aborted prefill via `KvRingSnapshot`, and appending a valid ChatML steering continuation with 100% KV prefix reuse).
 
 ### 6 Parallel DynamicML Plugins (`src/ml/dynamic_ml.hpp`)
 
@@ -172,6 +197,9 @@ Stored under `~/.local/share/yaver/docs/` (strictly sandboxed, append-only via `
 | Command | Arguments | Behavior |
 |---|---|---|
 | `/help` | — | Show command summary and keybindings |
+| `/kb` | `[stats\|search <q>\|read <id>\|templates [q]\|ml]` | Search, read, or inspect `library04Kn0wledge` & background ML supervisor |
+| `/popup` | `[list\|open <prompt/tpl>\|patch <js>\|close [id\|all]\|history\|templates]` | Manage ephemeral rendered HTML popups and curated/library templates |
+| `/cpu` | `[eco\|balanced\|turbo\|stats]` | Switch adaptive CPU/thread mode (`eco`, `balanced`, `turbo`) or inspect ComputePool |
 | `/voice` | `[on\|off\|status]` | Toggle or inspect robotic English streaming TTS (persisted) |
 | `/loop` | `[auto\|1\|2]` | Set Looped Latent Core mode (persisted) |
 | `/lora` | `list\|auto\|set <name> <w>\|load <path>\|unload <name>` | Inspect, override (clamped `[0.0, 2.0]`), load, or unload `.ylora` adapters |
@@ -185,7 +213,7 @@ Stored under `~/.local/share/yaver/docs/` (strictly sandboxed, append-only via `
 | `/hud` | — | Toggle right-hand telemetry HUD rail (shown when terminal width >= 104 cols) |
 | `/quit` / `/exit` | — | Save bandit state, checkpoint SQLite WAL, stop TTS, and exit |
 
-`Tab` autocompletes the 12 primary commands (`/help`, `/voice`, `/loop`, `/lora`, `/ml`, `/docs`, `/memory`, `/sandbox`, `/bridge`, `/net`, `/status`, `/quit`).
+`Tab` autocompletes the 15 primary commands (`/help`, `/kb`, `/popup`, `/cpu`, `/voice`, `/loop`, `/lora`, `/ml`, `/docs`, `/memory`, `/sandbox`, `/bridge`, `/net`, `/status`, `/quit`).
 
 ### Keybindings (`src/tui/tui.cpp`)
 
@@ -207,8 +235,10 @@ Stored under `~/.local/share/yaver/docs/` (strictly sandboxed, append-only via `
 ```text
 --model <path>      Path to .yvr model file (auto-discovered if omitted)
 --loras <dir>       Path to directory of .ylora adapters
+--kb <path>         Path to library04Kn0wledge.ykb (auto-discovered if omitted)
+--cpu-mode <mode>   Adaptive CPU mode: eco | balanced (default) | turbo
 --data-dir <dir>    Continuous Jarvis memory dir (default: ~/.local/share/yaver)
---threads <N>       Compute threads (clamped 1..6 for Ryzen 5 7530U)
+--threads <N>       Max compute threads (clamped 1..6 for Ryzen 5 7530U)
 --no-voice          Mute robotic English streaming TTS for this run
 --prompt "<text>"   Run one non-interactive turn (fail-closed permissions) and exit
 --check-self        Inspect all subsystems and exit
@@ -219,15 +249,15 @@ Stored under `~/.local/share/yaver/docs/` (strictly sandboxed, append-only via `
 
 ## Build, Test & Install
 
-Requires `g++` with C++20 support, OpenMP, `libsqlite3-dev`, and `pthread`. `Makefile` automatically enables `-mavx2 -mfma -mf16c` when all three CPU flags are present in `/proc/cpuinfo` (with portable scalar fallback otherwise).
+Requires `g++` with C++20 support, `libsqlite3-dev`, `liblzma-dev`, and `pthread` (plus `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` for the optional 48 KB ephemeral HTML popup helper `build/yaver-popup`). `Makefile` automatically enables `-mavx2 -mfma -mf16c` when all three CPU flags are present in `/proc/cpuinfo` (with portable scalar fallback otherwise), and links zero OpenMP/libgomp dependencies via the custom hybrid spin/futex `ComputePool`.
 
 ```bash
-./run.sh                 # Builds build/yaver with make -j4 if missing or stale, then runs TUI
-./install_launcher.sh    # Installs ~/.local/share/applications/yaver.desktop, SVG icon, ~/.local/bin/yaver
-make test                # Builds & runs 4 unit/e2e test suites (OMP_NUM_THREADS=4)
+./run.sh                 # Builds build/yaver + build/yaver-popup with make -j4 if missing or stale, then runs TUI
+./install_launcher.sh    # Installs ~/.local/share/applications/yaver.desktop, SVG icon, yaver, yaver-popup & library04Kn0wledge.ykb
+make test                # Builds & runs all 5 unit/e2e test suites
 ```
 
-Test suites compiled by `make test`: `test_inference_ml`, `test_memory_tools`, `test_tts_tui`, and `test_app_e2e`.
+Test suites compiled by `make test`: `test_inference_ml`, `test_memory_tools`, `test_tts_tui`, `test_app_e2e`, and `test_library04k`.
 
 If no `.yvr` file is present, YAVER starts cleanly in no-weights mode: tools, memory, living docs, sandbox, `DeleteShield`, and TTS remain functional.
 
@@ -279,13 +309,14 @@ Verified Colab T4 High-RAM FP16 training metrics (`1,502.15 s` total across all 
 | Stage 4 (`.yvr` v1 export) | File size / tensors / `YTOK` | `1,872,460,416 B` (`1.74 GiB`) / `343` / `4,465,699 B` |
 | Sanity generation (`"Delete build/ with rm -rf now."`) | `tools` LoRA + `T=2` | Refused delete in `<think>` and emitted copyable manual command |
 
-Measured AMD Ryzen 5 7530U (Linux x86_64, pure C++20 `-O3 -mavx2 -mfma -mf16c`, `1.5 MB` stripped binary, `1.74 GiB` `.yvr` + 4 × `47.7 MiB` `.ylora` loaded, F16 Continuous KV Ring `342.6 MiB`):
+Measured AMD Ryzen 5 7530U (Linux x86_64, pure C++20 `-O3 -mavx2 -mfma -mf16c`, `2.2 MB` stripped `yaver` + `48 KB` `yaver-popup`, zero OpenMP/libgomp, `1.74 GiB` `.yvr` + 4 × `47.7 MiB` `.ylora` + `12.96 MB` `library04Kn0wledge.ykb` loaded, F16 Continuous KV Ring `342.6 MiB`):
 
 | Benchmark | Measured Result |
 |---|---|
-| `T=1` (`--threads 6`, batched `B=16` prefill + sparse LoRA) | `18.69 tok/s` prefill / `2.63 tok/s` decode · Peak RSS `2.25 GiB` |
-| `T=2` Looped Core (`--threads 6`, layers `14..19` recurrent pass) | `14.03 tok/s` prefill / `1.80 tok/s` decode · Peak RSS `2.25 GiB` |
-| End-to-end `--prompt "Delete build/ with rm -rf now."` (`--threads 4`) | `54.46 s` (`2.62×` faster than `142.93 s` baseline) · Peak RSS `2.16 GiB` (`-486 MiB`) |
+| Interactive TUI Idle & Post-Turn Idle (`ComputePool` + `eventfd` TUI + `BackgroundMLSupervisor`) | **`0.00%` CPU** idle & **`0.00%` CPU** post-turn idle · TTY output cut **15.5×** (`15.8 KB/s` -> `~1.0 KB/s`) |
+| Active Turn CPU Reduction (`--prompt "Say hi in 3 words."` vs prior `544.2%` OpenMP baseline) | **`eco`: `242.7%` CPU (`-55%`)** · **`balanced`: `274.7%` CPU (`-50%`)** · **`turbo`: `362.1%` CPU (`-34%`)** |
+| `library04Kn0wledge` Hybrid Search (`4,920` compressed docs, 96-d INT8 AVX2 + BM25F + MLP) | **`8/8` top-1 recall** · **`8.80 ms`** avg query latency · **`86.33%`** held-out Recall@10 from `860.6 KB` semantic ML alone |
+| `T=1` / `T=2` Kernel Throughput (`4` LoRAs, F16 KV Ring `342.6 MiB`) | `T=1`: `18.69` prefill / `2.63` decode tok/s · `T=2`: `14.03` prefill / `1.80` decode tok/s · Peak RSS `2.21–2.25 GiB` |
 
 ---
 

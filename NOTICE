@@ -24,3 +24,20 @@ In accordance with the Apache License 2.0:
      TelemetryQualityEngine).
   4. Four parallel task-specialized Dynamic LoRA adapters (tools, code, multilingual, verify).
   5. Mixed-precision Q4_0 / Q8_0 .yvr binary quantization for x86-64 AVX2/FMA CPUs.
+
+Bundled Knowledge Library (`data/library04Kn0wledge.ykb`) Attributions:
+The compressed offline knowledge archive `library04Kn0wledge` bundles portable
+reference documentation, curated micro-tool HTML templates, UI components, and
+permissively licensed skills from:
+- `yunwiki`, `yuncomponents`, and Yunus Emre Vurgun original skills (MIT License).
+- `CloudAI-X/threejs-skills` (MIT License)
+- `greensock/gsap-skills` (MIT License)
+- `heygen-com/skills` (MIT License)
+- `FunwayHQ/sound-design-skill` (MIT License)
+- `bianbianzhu/procedural-sfx` (MIT License)
+- `Leonxlnx/taste-skill` (MIT License)
+- `heygen-com/hyperframes` (Apache License, Version 2.0)
+- `impeccable` (Apache License, Version 2.0)
+
+Offline semantic embeddings in `library04Kn0wledge.ykb` are compressed 96-d INT8
+SVD+Ridge projections distilled locally for fast AVX2 retrieval.

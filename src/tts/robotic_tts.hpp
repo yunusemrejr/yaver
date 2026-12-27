@@ -53,6 +53,9 @@ public:
     // Flushes any remaining buffered text as a final clause.
     void flush();
 
+    // Clears sticky markdown/tag stream filter state without interrupting active speech.
+    void reset_parser_state();
+
     // Immediately clears queued speech and halts active playback.
     void stop_speaking();
 
@@ -79,6 +82,8 @@ private:
     void worker_loop();
     void play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expected_epoch);
     void kill_active_player() noexcept;
+    void signal_wake_pipe() noexcept;
+    void drain_wake_pipe() noexcept;
     void emit_silent_level_envelope(const std::vector<int16_t>& pcm, uint64_t expected_epoch);
     void reset_stream_state_locked();
     void append_filtered_stream_locked(std::string_view token);
@@ -105,10 +110,21 @@ private:
     std::atomic<float> current_level_{0.0f};
     std::atomic<uint64_t> epoch_{0};
 
+    // Cached audio player binary resolved once in constructor (immutable afterward).
+    std::string player_path_;
+    bool player_is_pipewire_ = false;
+    bool player_is_alsa_ = false;
+
+    // Self-pipe for interrupting poll() immediately on epoch change or shutdown.
+    int wake_read_fd_ = -1;
+    int wake_write_fd_ = -1;
+
     // Active audio subprocess tracking
     std::mutex proc_mutex_;
+    std::condition_variable proc_cv_;
     int active_pid_ = -1;
     int active_fd_ = -1;
+    bool polling_fd_ = false;
 
     TTSStats stats_{};
     std::thread worker_;

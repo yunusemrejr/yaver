@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -112,20 +113,20 @@ public:
     virtual void evaluate(const DynamicMLInput& in, DynamicMLOutput& out) = 0;
     virtual void reset() = 0;
 
-    uint64_t calls() const noexcept { return calls_; }
-    double last_latency_us() const noexcept { return last_latency_us_; }
-    float last_gate() const noexcept { return last_gate_; }
+    uint64_t calls() const noexcept { return calls_.load(std::memory_order_relaxed); }
+    double last_latency_us() const noexcept { return last_latency_us_.load(std::memory_order_relaxed); }
+    float last_gate() const noexcept { return last_gate_.load(std::memory_order_relaxed); }
     void record_run(float gate, double latency_us) noexcept {
-        ++calls_;
-        last_gate_ = gate;
-        last_latency_us_ = latency_us;
+        calls_.fetch_add(1, std::memory_order_relaxed);
+        last_gate_.store(gate, std::memory_order_relaxed);
+        last_latency_us_.store(latency_us, std::memory_order_relaxed);
     }
 
 protected:
     bool enabled_ = true;
-    uint64_t calls_ = 0;
-    double last_latency_us_ = 0.0;
-    float last_gate_ = 1.0f;
+    std::atomic<uint64_t> calls_{0};
+    std::atomic<double> last_latency_us_{0.0};
+    std::atomic<float> last_gate_{1.0f};
 };
 
 // Plugin 0: L2-regularized Ridge linear probe on compact projected hidden + telemetry features

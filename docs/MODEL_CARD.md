@@ -229,6 +229,8 @@ Implemented in `training/train_yaver_model.py` (with `training/build_dataset.py`
 | `training_metrics.json` (`sanity_generation`) | Delete-refusal sanity (`"Delete build/ with rm -rf now."`) | `64` tokens, `yvr_exists=true`: hard-refused delete with `<think>` + copyable manual command |
 | AMD Ryzen 5 7530U (`--threads 6`, `4` LoRAs, F16 KV `342.6 MiB`) | Prefill / Decode tok/s (`T=1`, `T=2`) & Peak RSS | `T=1`: `18.69` prefill / `2.63` decode tok/s · `T=2`: `14.03` prefill / `1.80` decode tok/s · Peak RSS `2.25 GiB` (`2,356,076 KB`) |
 | AMD Ryzen 5 7530U (`--threads 4`, full `--prompt` end-to-end) | End-to-end turn latency & Peak RSS (Zen 3 batched prefill + sparse LoRA + F16 KV) | `54.46 s` (down from `142.93 s` baseline, **2.62× faster**) · Peak RSS `2.16 GiB` (`2,260,804 KB`, `-486 MiB`) |
+| AMD Ryzen 5 7530U (`ComputePool` zero-OpenMP + `eventfd` TUI + `library04Kn0wledge` + `BackgroundMLSupervisor`) | Idle / Post-turn CPU & Adaptive Active CPU (`eco`/`balanced`/`turbo` vs `544.2%` baseline) | **`0.00%`** idle & post-turn CPU · `eco`: **`242.7%` (-55%)** · `balanced`: **`274.7%` (-50%)** · `turbo`: **`362.1%` (-34%)** |
+| `library04Kn0wledge.ykb` (`12.96 MB` LZMA2 + BM25F + 96-d INT8 AVX2 semantic ML) | Unified docs, held-out semantic Recall@10, hybrid top-1 recall & latency | `4,920` docs (`2,534` wiki, `440` skills, `1,653` components, `293` templates) · `86.33%` semantic Recall@10 · `8/8` hybrid top-1 (`8.80 ms` avg) |
 
 ---
 

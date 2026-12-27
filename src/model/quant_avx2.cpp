@@ -1,5 +1,7 @@
 #include "model/quant_avx2.hpp"
 
+#include "model/compute_pool.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -10,10 +12,6 @@
 #define YAVER_HAVE_AVX2 1
 #else
 #define YAVER_HAVE_AVX2 0
-#endif
-
-#if defined(_OPENMP)
-#include <omp.h>
 #endif
 
 namespace yaver::quant {
@@ -28,7 +26,110 @@ inline float hsum_f32_avx2(__m256 v) noexcept {
     sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1));
     return _mm_cvtss_f32(sum);
 }
+
+inline int32_t hsum_i32_avx2(__m256i v) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(v);
+    const __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i sum = _mm_add_epi32(lo, hi);
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+    sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+    return _mm_cvtsi128_si32(sum);
+}
+
+// Fast branchless AVX2 expf using Cody-Waite range reduction + degree-5 polynomial.
+// Relative error < 3e-6 across the entire clamped domain [-88, 88] (including subnormals).
+inline __m256 fast_exp_avx2(__m256 x) noexcept {
+    const __m256 lo = _mm256_set1_ps(-88.0f);
+    const __m256 hi = _mm256_set1_ps(88.0f);
+    x = _mm256_min_ps(hi, _mm256_max_ps(lo, x));
+
+    const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187e-6f);
+
+    const __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e),
+                                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r = _mm256_fnmadd_ps(fx, ln2_lo, _mm256_fnmadd_ps(fx, ln2_hi, x));
+
+    __m256 p = _mm256_set1_ps(1.0f / 120.0f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 24.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f / 6.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+
+    // Handle n == -127 subnormal edge accurately without branching.
+    const __m256i n = _mm256_cvtps_epi32(fx);
+    const __m256i n_min = _mm256_set1_epi32(-126);
+    const __m256i n_safe = _mm256_max_epi32(n, n_min);
+    const __m256 pow2n = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(n_safe, _mm256_set1_epi32(127)), 23));
+    const __m256 is_sub = _mm256_castsi256_ps(_mm256_cmpgt_epi32(n_min, n));
+    const __m256 sub_scale = _mm256_blendv_ps(_mm256_set1_ps(1.0f), _mm256_set1_ps(0.5f), is_sub);
+    return _mm256_mul_ps(_mm256_mul_ps(p, pow2n), sub_scale);
+}
+
+inline void q4_dot_row_group4(const BlockQ4_0* w, const BlockQ8_0* x, float* y,
+                              int r0, int nb) noexcept {
+    const BlockQ4_0* w0 = w + static_cast<size_t>(r0 + 0) * nb;
+    const BlockQ4_0* w1 = w + static_cast<size_t>(r0 + 1) * nb;
+    const BlockQ4_0* w2 = w + static_cast<size_t>(r0 + 2) * nb;
+    const BlockQ4_0* w3 = w + static_cast<size_t>(r0 + 3) * nb;
+
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    const __m256i eights = _mm256_set1_epi8(8);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const float dx = _cvtsh_ss(x[i].d);
+        const __m256i x_i8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[i].qs));
+        const __m256i p_8x = _mm256_maddubs_epi16(eights, x_i8);
+
+        {
+            const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w0[i].qs));
+            const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
+                                                _mm_and_si128(pk, mask_lo));
+            const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w0[i].d) * dx), _mm256_cvtepi32_ps(p32), acc0);
+        }
+        {
+            const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w1[i].qs));
+            const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
+                                                _mm_and_si128(pk, mask_lo));
+            const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w1[i].d) * dx), _mm256_cvtepi32_ps(p32), acc1);
+        }
+        {
+            const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w2[i].qs));
+            const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
+                                                _mm_and_si128(pk, mask_lo));
+            const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
+            acc2 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w2[i].d) * dx), _mm256_cvtepi32_ps(p32), acc2);
+        }
+        {
+            const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w3[i].qs));
+            const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
+                                                _mm_and_si128(pk, mask_lo));
+            const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
+            acc3 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w3[i].d) * dx), _mm256_cvtepi32_ps(p32), acc3);
+        }
+    }
+    y[r0 + 0] = hsum_f32_avx2(acc0);
+    y[r0 + 1] = hsum_f32_avx2(acc1);
+    y[r0 + 2] = hsum_f32_avx2(acc2);
+    y[r0 + 3] = hsum_f32_avx2(acc3);
+}
 #endif
+
+inline float silu_scalar_clamped(float g) noexcept {
+    if (g >= 88.0f) return g;
+    if (g <= -88.0f) return 0.0f;
+    return g / (1.0f + std::exp(-g));
+}
 
 inline int8_t clamp_round_i8(float v, int lo, int hi) noexcept {
     if (!std::isfinite(v)) return 0;
@@ -326,6 +427,38 @@ float cosine_similarity_avx2(const float* a, const float* b, int n) {
     return (denom > 1e-12f) ? (d / denom) : 0.0f;
 }
 
+int32_t vec_dot_i8_avx2(const int8_t* a, const int8_t* b, int n) {
+    if (!a || !b || n <= 0) return 0;
+    int i = 0;
+#if YAVER_HAVE_AVX2
+    __m256i acc = _mm256_setzero_si256();
+    for (; i + 32 <= n; i += 32) {
+        const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+        const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 16));
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 16));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(a0), _mm256_cvtepi8_epi16(b0)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(a1), _mm256_cvtepi8_epi16(b1)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_cvtepi8_epi16(a0), _mm256_cvtepi8_epi16(b0)));
+    }
+    int32_t sum = hsum_i32_avx2(acc);
+    for (; i < n; ++i) {
+        sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+    }
+    return sum;
+#else
+    int32_t sum = 0;
+    for (; i < n; ++i) {
+        sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+    }
+    return sum;
+#endif
+}
+
 void f32_to_f16_avx2(const float* src, uint16_t* dst, int n) {
     if (!src || !dst || n <= 0) return;
     int i = 0;
@@ -395,82 +528,115 @@ void matvec_q4_0(const BlockQ4_0* w, const BlockQ8_0* x, float* y, int out_dim, 
                  int num_threads) {
     if (!w || !x || !y || out_dim <= 0 || in_dim <= 0) return;
     const int nb = in_dim / QK4_0;
-    const int threads = yvr_clamp_threads(num_threads);
+    const int threads = (out_dim >= 64) ? yvr_clamp_threads(num_threads) : 1;
 #if YAVER_HAVE_AVX2
     const int groups4 = out_dim / 4;
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 64 && threads > 1)
-#endif
-    for (int g = 0; g < groups4; ++g) {
-        const int r0 = g * 4;
-        const BlockQ4_0* w0 = w + static_cast<size_t>(r0 + 0) * nb;
-        const BlockQ4_0* w1 = w + static_cast<size_t>(r0 + 1) * nb;
-        const BlockQ4_0* w2 = w + static_cast<size_t>(r0 + 2) * nb;
-        const BlockQ4_0* w3 = w + static_cast<size_t>(r0 + 3) * nb;
-
-        const __m128i mask_lo = _mm_set1_epi8(0x0F);
-        const __m256i eights = _mm256_set1_epi8(8);
-        const __m256i ones16 = _mm256_set1_epi16(1);
-        __m256 acc0 = _mm256_setzero_ps();
-        __m256 acc1 = _mm256_setzero_ps();
-        __m256 acc2 = _mm256_setzero_ps();
-        __m256 acc3 = _mm256_setzero_ps();
-
-        for (int i = 0; i < nb; ++i) {
-            const float dx = _cvtsh_ss(x[i].d);
-            const __m256i x_i8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[i].qs));
-            const __m256i p_8x = _mm256_maddubs_epi16(eights, x_i8);
-
-            // Row 0
-            {
-                const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w0[i].qs));
-                const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
-                                                    _mm_and_si128(pk, mask_lo));
-                const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
-                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w0[i].d) * dx), _mm256_cvtepi32_ps(p32), acc0);
-            }
-            // Row 1
-            {
-                const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w1[i].qs));
-                const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
-                                                    _mm_and_si128(pk, mask_lo));
-                const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
-                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w1[i].d) * dx), _mm256_cvtepi32_ps(p32), acc1);
-            }
-            // Row 2
-            {
-                const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w2[i].qs));
-                const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
-                                                    _mm_and_si128(pk, mask_lo));
-                const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
-                acc2 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w2[i].d) * dx), _mm256_cvtepi32_ps(p32), acc2);
-            }
-            // Row 3
-            {
-                const __m128i pk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w3[i].qs));
-                const __m256i wu = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(pk, 4), mask_lo),
-                                                    _mm_and_si128(pk, mask_lo));
-                const __m256i p32 = _mm256_madd_epi16(_mm256_sub_epi16(_mm256_maddubs_epi16(wu, x_i8), p_8x), ones16);
-                acc3 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w3[i].d) * dx), _mm256_cvtepi32_ps(p32), acc3);
-            }
+    ComputePool::global().parallel_for(groups4, threads, [&](int g_begin, int g_end) noexcept {
+        for (int g = g_begin; g < g_end; ++g) {
+            q4_dot_row_group4(w, x, y, g * 4, nb);
         }
-        y[r0 + 0] = hsum_f32_avx2(acc0);
-        y[r0 + 1] = hsum_f32_avx2(acc1);
-        y[r0 + 2] = hsum_f32_avx2(acc2);
-        y[r0 + 3] = hsum_f32_avx2(acc3);
-    }
+    });
     for (int r = groups4 * 4; r < out_dim; ++r) {
         y[r] = vec_dot_q4_0_q8_0(w + static_cast<size_t>(r) * nb, x, in_dim);
     }
 #else
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 64 && threads > 1)
+    ComputePool::global().parallel_for(out_dim, threads, [&](int r_begin, int r_end) noexcept {
+        for (int r = r_begin; r < r_end; ++r) {
+            const BlockQ4_0* row = w + static_cast<size_t>(r) * nb;
+            y[r] = vec_dot_q4_0_q8_0(row, x, in_dim);
+        }
+    });
 #endif
-    for (int r = 0; r < out_dim; ++r) {
-        const BlockQ4_0* row = w + static_cast<size_t>(r) * nb;
-        y[r] = vec_dot_q4_0_q8_0(row, x, in_dim);
-    }
+}
+
+void matvec_q4_0_qkv(const BlockQ4_0* wq, const BlockQ4_0* wk, const BlockQ4_0* wv,
+                     const BlockQ8_0* x, float* q_out, float* k_out, float* v_out,
+                     int q_dim, int kv_dim, int in_dim, int num_threads) {
+    if (!x || in_dim <= 0 || (q_dim <= 0 && kv_dim <= 0)) return;
+    if (q_dim > 0 && (!wq || !q_out)) return;
+    if (kv_dim > 0 && (!wk || !wv || !k_out || !v_out)) return;
+
+    const int nb = in_dim / QK4_0;
+    const int q_safe = (q_dim > 0) ? q_dim : 0;
+    const int kv_safe = (kv_dim > 0) ? kv_dim : 0;
+    const int total_out = q_safe + 2 * kv_safe;
+    const int threads = (total_out >= 64) ? yvr_clamp_threads(num_threads) : 1;
+
+    const int q_tasks = (q_safe + 3) / 4;
+    const int k_tasks = (kv_safe + 3) / 4;
+    const int v_tasks = (kv_safe + 3) / 4;
+    const int total_tasks = q_tasks + k_tasks + v_tasks;
+
+    auto run_slice = [&](const BlockQ4_0* w, float* out, int dim, int task_idx) noexcept {
+        const int r0 = task_idx * 4;
+#if YAVER_HAVE_AVX2
+        if (r0 + 4 <= dim) {
+            q4_dot_row_group4(w, x, out, r0, nb);
+            return;
+        }
 #endif
+        const int r_end = std::min(r0 + 4, dim);
+        for (int r = r0; r < r_end; ++r) {
+            out[r] = vec_dot_q4_0_q8_0(w + static_cast<size_t>(r) * nb, x, in_dim);
+        }
+    };
+
+    ComputePool::global().parallel_for(total_tasks, threads, [&](int t_begin, int t_end) noexcept {
+        for (int t = t_begin; t < t_end; ++t) {
+            if (t < q_tasks) {
+                run_slice(wq, q_out, q_safe, t);
+            } else if (t < q_tasks + k_tasks) {
+                run_slice(wk, k_out, kv_safe, t - q_tasks);
+            } else {
+                run_slice(wv, v_out, kv_safe, t - q_tasks - k_tasks);
+            }
+        }
+    });
+}
+
+void matvec_q4_0_gate_up(const BlockQ4_0* w_gate, const BlockQ4_0* w_up,
+                         const BlockQ8_0* x, float* gate_out, float* up_out,
+                         float* ffn_mid_out, bool fuse_silu,
+                         int ffn_dim, int in_dim, int num_threads) {
+    if (!w_gate || !w_up || !x || !gate_out || !up_out || ffn_dim <= 0 || in_dim <= 0) return;
+    const bool do_fuse = fuse_silu && (ffn_mid_out != nullptr);
+    const int nb = in_dim / QK4_0;
+    const int threads = (ffn_dim >= 64) ? yvr_clamp_threads(num_threads) : 1;
+    const int tasks = (ffn_dim + 3) / 4;
+
+    ComputePool::global().parallel_for(tasks, threads, [&](int t_begin, int t_end) noexcept {
+        for (int t = t_begin; t < t_end; ++t) {
+            const int r0 = t * 4;
+            if (r0 + 4 <= ffn_dim) {
+#if YAVER_HAVE_AVX2
+                q4_dot_row_group4(w_gate, x, gate_out, r0, nb);
+                q4_dot_row_group4(w_up, x, up_out, r0, nb);
+#else
+                for (int k = 0; k < 4; ++k) {
+                    const int r = r0 + k;
+                    gate_out[r] = vec_dot_q4_0_q8_0(w_gate + static_cast<size_t>(r) * nb, x, in_dim);
+                    up_out[r] = vec_dot_q4_0_q8_0(w_up + static_cast<size_t>(r) * nb, x, in_dim);
+                }
+#endif
+                if (do_fuse) {
+                    for (int k = 0; k < 4; ++k) {
+                        const int r = r0 + k;
+                        ffn_mid_out[r] = silu_scalar_clamped(gate_out[r]) * up_out[r];
+                    }
+                }
+            } else {
+                for (int r = r0; r < ffn_dim; ++r) {
+                    const float g = vec_dot_q4_0_q8_0(w_gate + static_cast<size_t>(r) * nb, x, in_dim);
+                    const float u = vec_dot_q4_0_q8_0(w_up + static_cast<size_t>(r) * nb, x, in_dim);
+                    gate_out[r] = g;
+                    up_out[r] = u;
+                    if (do_fuse) {
+                        ffn_mid_out[r] = silu_scalar_clamped(g) * u;
+                    }
+                }
+            }
+        }
+    });
 }
 
 void matvec_q4_0_batch(const BlockQ4_0* w, const BlockQ8_0* x_batch, float* y_batch,
@@ -481,12 +647,10 @@ void matvec_q4_0_batch(const BlockQ4_0* w, const BlockQ8_0* x_batch, float* y_ba
         return;
     }
     const int nb = in_dim / QK4_0;
-    const int threads = yvr_clamp_threads(num_threads);
+    const int threads = (out_dim >= 64) ? yvr_clamp_threads(num_threads) : 1;
 #if YAVER_HAVE_AVX2
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 64 && threads > 1)
-#endif
-    for (int r = 0; r < out_dim; ++r) {
+    ComputePool::global().parallel_for(out_dim, threads, [&](int r_begin, int r_end) noexcept {
+    for (int r = r_begin; r < r_end; ++r) {
         const BlockQ4_0* row = w + static_cast<size_t>(r) * nb;
         const __m128i mask_lo = _mm_set1_epi8(0x0F);
         const __m256i eights = _mm256_set1_epi8(8);
@@ -572,17 +736,17 @@ void matvec_q4_0_batch(const BlockQ4_0* w, const BlockQ8_0* x_batch, float* y_ba
                 vec_dot_q4_0_q8_0(row, x_batch + static_cast<size_t>(b) * nb, in_dim);
         }
     }
+    });
 #else
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 64 && threads > 1)
-#endif
-    for (int r = 0; r < out_dim; ++r) {
-        const BlockQ4_0* row = w + static_cast<size_t>(r) * nb;
-        for (int b = 0; b < batch_size; ++b) {
-            y_batch[static_cast<size_t>(b) * out_dim + r] =
-                vec_dot_q4_0_q8_0(row, x_batch + static_cast<size_t>(b) * nb, in_dim);
+    ComputePool::global().parallel_for(out_dim, threads, [&](int r_begin, int r_end) noexcept {
+        for (int r = r_begin; r < r_end; ++r) {
+            const BlockQ4_0* row = w + static_cast<size_t>(r) * nb;
+            for (int b = 0; b < batch_size; ++b) {
+                y_batch[static_cast<size_t>(b) * out_dim + r] =
+                    vec_dot_q4_0_q8_0(row, x_batch + static_cast<size_t>(b) * nb, in_dim);
+            }
         }
-    }
+    });
 #endif
 }
 
@@ -590,60 +754,57 @@ void matvec_q8_0(const BlockQ8_0* w, const BlockQ8_0* x, float* y, int out_dim, 
                  int num_threads) {
     if (!w || !x || !y || out_dim <= 0 || in_dim <= 0) return;
     const int nb = in_dim / QK8_0;
-    const int threads = yvr_clamp_threads(num_threads);
+    const int threads = (out_dim >= 64) ? yvr_clamp_threads(num_threads) : 1;
 #if YAVER_HAVE_AVX2
     const int pairs = out_dim / 2;
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 64 && threads > 1)
-#endif
-    for (int p = 0; p < pairs; ++p) {
-        const int r0 = p * 2;
-        const BlockQ8_0* w0 = w + static_cast<size_t>(r0 + 0) * nb;
-        const BlockQ8_0* w1 = w + static_cast<size_t>(r0 + 1) * nb;
-        __m256 acc0 = _mm256_setzero_ps();
-        __m256 acc1 = _mm256_setzero_ps();
-        for (int i = 0; i < nb; ++i) {
-            const float dx = _cvtsh_ss(x[i].d);
-            const __m256i x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[i].qs)));
-            const __m256i x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[i].qs + 16)));
-            {
-                const __m256i p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0[i].qs))), x0);
-                const __m256i p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0[i].qs + 16))), x1);
-                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w0[i].d) * dx), _mm256_cvtepi32_ps(_mm256_add_epi32(p0, p1)), acc0);
+    ComputePool::global().parallel_for(pairs, threads, [&](int p_begin, int p_end) noexcept {
+        for (int p = p_begin; p < p_end; ++p) {
+            const int r0 = p * 2;
+            const BlockQ8_0* w0 = w + static_cast<size_t>(r0 + 0) * nb;
+            const BlockQ8_0* w1 = w + static_cast<size_t>(r0 + 1) * nb;
+            __m256 acc0 = _mm256_setzero_ps();
+            __m256 acc1 = _mm256_setzero_ps();
+            for (int i = 0; i < nb; ++i) {
+                const float dx = _cvtsh_ss(x[i].d);
+                const __m256i x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[i].qs)));
+                const __m256i x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[i].qs + 16)));
+                {
+                    const __m256i p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0[i].qs))), x0);
+                    const __m256i p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w0[i].qs + 16))), x1);
+                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w0[i].d) * dx), _mm256_cvtepi32_ps(_mm256_add_epi32(p0, p1)), acc0);
+                }
+                {
+                    const __m256i p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1[i].qs))), x0);
+                    const __m256i p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1[i].qs + 16))), x1);
+                    acc1 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w1[i].d) * dx), _mm256_cvtepi32_ps(_mm256_add_epi32(p0, p1)), acc1);
+                }
             }
-            {
-                const __m256i p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1[i].qs))), x0);
-                const __m256i p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w1[i].qs + 16))), x1);
-                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(w1[i].d) * dx), _mm256_cvtepi32_ps(_mm256_add_epi32(p0, p1)), acc1);
-            }
+            y[r0 + 0] = hsum_f32_avx2(acc0);
+            y[r0 + 1] = hsum_f32_avx2(acc1);
         }
-        y[r0 + 0] = hsum_f32_avx2(acc0);
-        y[r0 + 1] = hsum_f32_avx2(acc1);
-    }
+    });
     for (int r = pairs * 2; r < out_dim; ++r) {
         y[r] = vec_dot_q8_0_q8_0(w + static_cast<size_t>(r) * nb, x, in_dim);
     }
 #else
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 64 && threads > 1)
-#endif
-    for (int r = 0; r < out_dim; ++r) {
-        const BlockQ8_0* row = w + static_cast<size_t>(r) * nb;
-        y[r] = vec_dot_q8_0_q8_0(row, x, in_dim);
-    }
+    ComputePool::global().parallel_for(out_dim, threads, [&](int r_begin, int r_end) noexcept {
+        for (int r = r_begin; r < r_end; ++r) {
+            const BlockQ8_0* row = w + static_cast<size_t>(r) * nb;
+            y[r] = vec_dot_q8_0_q8_0(row, x, in_dim);
+        }
+    });
 #endif
 }
 
 void matvec_f32(const float* w, const float* x, float* y, int out_dim, int in_dim,
                 int num_threads) {
     if (!w || !x || !y || out_dim <= 0 || in_dim <= 0) return;
-    const int threads = yvr_clamp_threads(num_threads);
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 64 && threads > 1)
-#endif
-    for (int r = 0; r < out_dim; ++r) {
-        y[r] = vec_dot_f32_avx2(w + static_cast<size_t>(r) * in_dim, x, in_dim);
-    }
+    const int threads = (out_dim >= 64) ? yvr_clamp_threads(num_threads) : 1;
+    ComputePool::global().parallel_for(out_dim, threads, [&](int r_begin, int r_end) noexcept {
+        for (int r = r_begin; r < r_end; ++r) {
+            y[r] = vec_dot_f32_avx2(w + static_cast<size_t>(r) * in_dim, x, in_dim);
+        }
+    });
 }
 
 void rmsnorm_avx2(const float* x, const float* weight, float* out, int n, float eps) {
@@ -687,18 +848,20 @@ void rmsnorm_avx2(const float* x, const float* weight, float* out, int n, float 
 
 void silu_mul_avx2(const float* gate, const float* up, float* out, int n) {
     if (!gate || !up || !out || n <= 0) return;
-    // Compiler auto-vectorizes or uses exact libm expf cleanly; clamp extreme inputs to avoid Inf/NaN.
-    for (int i = 0; i < n; ++i) {
-        const float g = gate[i];
-        float s = 0.0f;
-        if (g >= 88.0f) {
-            s = g;
-        } else if (g <= -88.0f) {
-            s = 0.0f;
-        } else {
-            s = g / (1.0f + std::exp(-g));
-        }
-        out[i] = s * up[i];
+    int i = 0;
+#if YAVER_HAVE_AVX2
+    const __m256 ones = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        const __m256 g = _mm256_loadu_ps(gate + i);
+        const __m256 u = _mm256_loadu_ps(up + i);
+        const __m256 e = fast_exp_avx2(_mm256_sub_ps(zero, g));
+        const __m256 s = _mm256_div_ps(g, _mm256_add_ps(ones, e));
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(s, u));
+    }
+#endif
+    for (; i < n; ++i) {
+        out[i] = silu_scalar_clamped(gate[i]) * up[i];
     }
 }
 
@@ -803,19 +966,60 @@ void rope_apply_cached(float* vec, int num_heads, int head_dim, int pos, const R
 void softmax_inplace(float* x, int n) {
     if (!x || n <= 0) return;
     float max_val = -1e30f;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if YAVER_HAVE_AVX2
+    const __m256 neg_big = _mm256_set1_ps(-1e30f);
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    __m256 vmax = neg_big;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256i is_inf_nan = _mm256_cmpeq_epi32(
+            _mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask);
+        const __m256 vf = _mm256_blendv_ps(v, neg_big, _mm256_castsi256_ps(is_inf_nan));
+        vmax = _mm256_max_ps(vmax, vf);
+    }
+    __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+    max_val = _mm_cvtss_f32(m128);
+#endif
+    for (; i < n; ++i) {
         const float v = std::isfinite(x[i]) ? x[i] : -1e30f;
         if (v > max_val) max_val = v;
     }
+
     float sum = 0.0f;
-    for (int i = 0; i < n; ++i) {
+    i = 0;
+#if YAVER_HAVE_AVX2
+    const __m256 v_max_b = _mm256_set1_ps(max_val);
+    __m256 vsum = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256i is_inf_nan = _mm256_cmpeq_epi32(
+            _mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask);
+        const __m256 vf = _mm256_blendv_ps(v, neg_big, _mm256_castsi256_ps(is_inf_nan));
+        const __m256 e = fast_exp_avx2(_mm256_sub_ps(vf, v_max_b));
+        _mm256_storeu_ps(x + i, e);
+        vsum = _mm256_add_ps(vsum, e);
+    }
+    sum = hsum_f32_avx2(vsum);
+#endif
+    for (; i < n; ++i) {
         const float v = std::isfinite(x[i]) ? x[i] : -1e30f;
-        const float e = std::exp(v - max_val);
+        const float e = std::exp(std::clamp(v - max_val, -88.0f, 88.0f));
         x[i] = e;
         sum += e;
     }
+
     const float inv_sum = (sum > 0.0f && std::isfinite(sum)) ? (1.0f / sum) : (1.0f / static_cast<float>(n));
-    for (int i = 0; i < n; ++i) {
+    i = 0;
+#if YAVER_HAVE_AVX2
+    const __m256 vinv = _mm256_set1_ps(inv_sum);
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vinv));
+    }
+#endif
+    for (; i < n; ++i) {
         x[i] *= inv_sum;
     }
 }

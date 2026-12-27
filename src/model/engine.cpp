@@ -1,5 +1,6 @@
 #include "model/engine.hpp"
 
+#include "model/compute_pool.hpp"
 #include "model/quant_avx2.hpp"
 
 #include <algorithm>
@@ -13,10 +14,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
 
 namespace yaver {
 namespace {
@@ -181,6 +178,9 @@ void YaverModelEngine::allocate_scratch() {
     v_.assign(kv_dim_, 0.0f);
     attn_out_.assign(q_dim_, 0.0f);
     attn_scores_.assign(std::max<size_t>(static_cast<size_t>(header_.num_heads) * total_kv, 1u), 0.0f);
+    attn_k_ptrs_.assign(std::max<size_t>(total_kv, 1u), nullptr);
+    attn_v_ptrs_.assign(std::max<size_t>(total_kv, 1u), nullptr);
+    attn_k_pos_.assign(std::max<size_t>(total_kv, 1u), 0);
     q_rot_.assign(header_.head_dim, 0.0f);
     k_rot_.assign(static_cast<size_t>(header_.num_kv_heads) * header_.head_dim, 0.0f);
     gate_.assign(ffn, 0.0f);
@@ -198,6 +198,7 @@ void YaverModelEngine::allocate_scratch() {
     // Scratch space for up to rank-1024 Dynamic LoRA intermediates
     lora_scratch_.assign(1024u, 0.0f);
     lora_scratch_q8_.assign(32u, BlockQ8_0{});
+    sample_cand_.reserve(header_.vocab_size);
 
     // Pre-allocated batched prefill scratch (~3.2 MiB for B=16 on 3B)
     const size_t B = static_cast<size_t>(kPrefillBatchSize);
@@ -233,6 +234,7 @@ bool YaverModelEngine::load(const EngineConfig& cfg, std::string* err) {
     unload();
     cfg_ = cfg;
     cfg_.num_threads = yvr_clamp_threads(cfg_.num_threads);
+    cpu_mode_.store(cfg_.cpu_mode, std::memory_order_release);
 
     std::error_code ec;
     if (cfg_.model_path.empty() || !std::filesystem::exists(cfg_.model_path, ec)) {
@@ -449,7 +451,8 @@ void YaverModelEngine::reset_context() noexcept {
 }
 
 void YaverModelEngine::compute_attention_single(uint32_t layer_idx, uint32_t kv_slot,
-                                                int64_t logical_pos, float* q_buf, float* out_buf) {
+                                                int64_t logical_pos, float* q_buf, float* out_buf,
+                                                int num_threads) {
     const int head_dim = static_cast<int>(header_.head_dim);
     const int num_heads = static_cast<int>(header_.num_heads);
     const int num_kv_heads = static_cast<int>(header_.num_kv_heads);
@@ -464,60 +467,68 @@ void YaverModelEngine::compute_attention_single(uint32_t layer_idx, uint32_t kv_
     }
 
     std::memset(out_buf, 0, static_cast<size_t>(q_dim_) * sizeof(float));
+    if (seq_len == 0) return;
+
     const size_t needed_scores = static_cast<size_t>(num_heads) * seq_len;
     if (attn_scores_.size() < needed_scores) {
         attn_scores_.resize(needed_scores, 0.0f);
     }
-
-    const int attn_threads = std::min(cfg_.num_threads, num_kv_heads);
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) num_threads(attn_threads) if (seq_len >= 32u && attn_threads > 1)
-#endif
-    for (int kvh = 0; kvh < num_kv_heads; ++kvh) {
-        const int qh_base = kvh * gqa_ratio;
-        float* k_rot_local = k_rot_.data() + static_cast<size_t>(kvh) * head_dim;
-        float* scores_base = attn_scores_.data() + static_cast<size_t>(qh_base) * seq_len;
-
-        for (uint32_t t = 0; t < seq_len; ++t) {
-            const uint16_t* k_f16 = nullptr;
-            const uint16_t* v_f16 = nullptr;
-            int64_t k_log_pos = 0;
-            int k_eff_pos = 0;
-            kv_ring_.get_entry_f16(layer_idx, kv_slot, t, k_f16, v_f16, k_log_pos, k_eff_pos);
-
-            const uint16_t* k_h_f16 = k_f16 + static_cast<size_t>(kvh) * head_dim;
-            if (use_rope) {
-                quant::f16_to_f32_avx2(k_h_f16, k_rot_local, head_dim);
-                quant::rope_apply_cached(k_rot_local, 1, head_dim, k_eff_pos, rope_table_);
-                for (int g = 0; g < gqa_ratio; ++g) {
-                    const float* q_h = q_buf + static_cast<size_t>(qh_base + g) * head_dim;
-                    scores_base[static_cast<size_t>(g) * seq_len + t] =
-                        quant::vec_dot_f32_avx2(q_h, k_rot_local, head_dim) * inv_sqrt_hd;
-                }
-            } else {
-                for (int g = 0; g < gqa_ratio; ++g) {
-                    const float* q_h = q_buf + static_cast<size_t>(qh_base + g) * head_dim;
-                    scores_base[static_cast<size_t>(g) * seq_len + t] =
-                        quant::vec_dot_f32_f16_avx2(q_h, k_h_f16, head_dim) * inv_sqrt_hd;
-                }
-            }
-        }
-
-        for (int g = 0; g < gqa_ratio; ++g) {
-            float* sc = scores_base + static_cast<size_t>(g) * seq_len;
-            quant::softmax_inplace(sc, static_cast<int>(seq_len));
-            float* out_h = out_buf + static_cast<size_t>(qh_base + g) * head_dim;
-            for (uint32_t t = 0; t < seq_len; ++t) {
-                const uint16_t* k_f16 = nullptr;
-                const uint16_t* v_f16 = nullptr;
-                int64_t k_log_pos = 0;
-                int k_eff_pos = 0;
-                kv_ring_.get_entry_f16(layer_idx, kv_slot, t, k_f16, v_f16, k_log_pos, k_eff_pos);
-                const uint16_t* v_h_f16 = v_f16 + static_cast<size_t>(kvh) * head_dim;
-                quant::axpy_f16_avx2(out_h, sc[t], v_h_f16, head_dim);
-            }
-        }
+    if (attn_k_ptrs_.size() < seq_len) {
+        attn_k_ptrs_.resize(seq_len, nullptr);
+        attn_v_ptrs_.resize(seq_len, nullptr);
+        attn_k_pos_.resize(seq_len, 0);
     }
+
+    // Cache K/V pointers and effective RoPE positions once per step (avoids 2x*num_kv_heads redundant lookups).
+    for (uint32_t t = 0; t < seq_len; ++t) {
+        const uint16_t* k_f16 = nullptr;
+        const uint16_t* v_f16 = nullptr;
+        int64_t k_log_pos = 0;
+        int k_eff_pos = 0;
+        kv_ring_.get_entry_f16(layer_idx, kv_slot, t, k_f16, v_f16, k_log_pos, k_eff_pos);
+        attn_k_ptrs_[t] = k_f16;
+        attn_v_ptrs_[t] = v_f16;
+        attn_k_pos_[t] = k_eff_pos;
+    }
+
+    const int attn_threads = (seq_len >= 32u) ? std::min(num_threads, num_kv_heads) : 1;
+    ComputePool::global().parallel_for(num_kv_heads, attn_threads, [&](int kvh_begin, int kvh_end) noexcept {
+        for (int kvh = kvh_begin; kvh < kvh_end; ++kvh) {
+            const int qh_base = kvh * gqa_ratio;
+            float* k_rot_local = k_rot_.data() + static_cast<size_t>(kvh) * head_dim;
+            float* scores_base = attn_scores_.data() + static_cast<size_t>(qh_base) * seq_len;
+            const size_t head_off = static_cast<size_t>(kvh) * head_dim;
+
+            for (uint32_t t = 0; t < seq_len; ++t) {
+                const uint16_t* k_h_f16 = attn_k_ptrs_[t] + head_off;
+                if (use_rope) {
+                    quant::f16_to_f32_avx2(k_h_f16, k_rot_local, head_dim);
+                    quant::rope_apply_cached(k_rot_local, 1, head_dim, attn_k_pos_[t], rope_table_);
+                    for (int g = 0; g < gqa_ratio; ++g) {
+                        const float* q_h = q_buf + static_cast<size_t>(qh_base + g) * head_dim;
+                        scores_base[static_cast<size_t>(g) * seq_len + t] =
+                            quant::vec_dot_f32_avx2(q_h, k_rot_local, head_dim) * inv_sqrt_hd;
+                    }
+                } else {
+                    for (int g = 0; g < gqa_ratio; ++g) {
+                        const float* q_h = q_buf + static_cast<size_t>(qh_base + g) * head_dim;
+                        scores_base[static_cast<size_t>(g) * seq_len + t] =
+                            quant::vec_dot_f32_f16_avx2(q_h, k_h_f16, head_dim) * inv_sqrt_hd;
+                    }
+                }
+            }
+
+            for (int g = 0; g < gqa_ratio; ++g) {
+                float* sc = scores_base + static_cast<size_t>(g) * seq_len;
+                quant::softmax_inplace(sc, static_cast<int>(seq_len));
+                float* out_h = out_buf + static_cast<size_t>(qh_base + g) * head_dim;
+                for (uint32_t t = 0; t < seq_len; ++t) {
+                    const uint16_t* v_h_f16 = attn_v_ptrs_[t] + head_off;
+                    quant::axpy_f16_avx2(out_h, sc[t], v_h_f16, head_dim);
+                }
+            }
+        }
+    });
 }
 
 void YaverModelEngine::run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos,
@@ -527,16 +538,15 @@ void YaverModelEngine::run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t l
     const int ffn = static_cast<int>(header_.intermediate_size);
     const int q_dim = static_cast<int>(q_dim_);
     const int kv_dim = static_cast<int>(kv_dim_);
-    const int threads = cfg_.num_threads;
+    const int threads = effective_decode_threads(cfg_.num_threads, cpu_mode_.load(std::memory_order_acquire));
 
     // 1. Attention RMSNorm + Q8_0 activation quantization
     quant::rmsnorm_avx2(h_.data(), lw.in_norm, h_norm_.data(), h, header_.rms_norm_eps);
     quant::quantize_row_q8_0(h_norm_.data(), x_q8_.data(), h);
 
-    // 2. Q/K/V projections + lockless sparse parallel Dynamic LoRA injection
-    quant::matvec_q4_0(lw.q_proj, x_q8_.data(), q_.data(), q_dim, h, threads);
-    quant::matvec_q4_0(lw.k_proj, x_q8_.data(), k_.data(), kv_dim, h, threads);
-    quant::matvec_q4_0(lw.v_proj, x_q8_.data(), v_.data(), kv_dim, h, threads);
+    // 2. Fused Q/K/V projection (single dispatch) + lockless sparse parallel Dynamic LoRA injection
+    quant::matvec_q4_0_qkv(lw.q_proj, lw.k_proj, lw.v_proj, x_q8_.data(),
+                           q_.data(), k_.data(), v_.data(), q_dim, kv_dim, h, threads);
 
     if (!active_loras.empty()) {
         loras_.apply_delta_view(active_loras, layer_idx, LoraProjId::Q, x_q8_.data(), h_norm_.data(), h,
@@ -557,7 +567,7 @@ void YaverModelEngine::run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t l
     kv_ring_.append(layer_idx, kv_slot, logical_pos, k_.data(), v_.data());
 
     // 4. Parallel GQA Attention over F16 Continuous KV Ring with cached AVX2 RoPE
-    compute_attention_single(layer_idx, kv_slot, logical_pos, q_.data(), attn_out_.data());
+    compute_attention_single(layer_idx, kv_slot, logical_pos, q_.data(), attn_out_.data(), threads);
 
     // 5. Output projection + Dynamic LoRA + residual
     quant::quantize_row_q8_0(attn_out_.data(), x_q8_.data(), q_dim);
@@ -570,13 +580,15 @@ void YaverModelEngine::run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t l
     }
     for (int i = 0; i < h; ++i) h_[i] += proj_tmp_[i];
 
-    // 6. SwiGLU FFN + Dynamic LoRA + residual
+    // 6. Fused SwiGLU FFN (inline SiLU when no LoRA active) + Dynamic LoRA + residual
     quant::rmsnorm_avx2(h_.data(), lw.post_norm, h_norm_.data(), h, header_.rms_norm_eps);
     quant::quantize_row_q8_0(h_norm_.data(), x_q8_.data(), h);
-    quant::matvec_q4_0(lw.gate_proj, x_q8_.data(), gate_.data(), ffn, h, threads);
-    quant::matvec_q4_0(lw.up_proj, x_q8_.data(), up_.data(), ffn, h, threads);
+    const bool fuse_silu = active_loras.empty();
+    quant::matvec_q4_0_gate_up(lw.gate_proj, lw.up_proj, x_q8_.data(),
+                               gate_.data(), up_.data(), ffn_mid_.data(),
+                               fuse_silu, ffn, h, threads);
 
-    if (!active_loras.empty()) {
+    if (!fuse_silu) {
         loras_.apply_delta_view(active_loras, layer_idx, LoraProjId::GATE, x_q8_.data(), h_norm_.data(), h,
                                 gate_.data(), ffn, lora_scratch_.data(),
                                 static_cast<int>(lora_scratch_.size()),
@@ -585,9 +597,8 @@ void YaverModelEngine::run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t l
                                 up_.data(), ffn, lora_scratch_.data(),
                                 static_cast<int>(lora_scratch_.size()),
                                 lora_scratch_q8_.data(), static_cast<int>(lora_scratch_q8_.size()), threads);
+        quant::silu_mul_avx2(gate_.data(), up_.data(), ffn_mid_.data(), ffn);
     }
-
-    quant::silu_mul_avx2(gate_.data(), up_.data(), ffn_mid_.data(), ffn);
     quant::quantize_row_q8_0(ffn_mid_.data(), ffn_q8_.data(), ffn);
     quant::matvec_q4_0(lw.down_proj, ffn_q8_.data(), proj_tmp_.data(), h, ffn, threads);
     if (!active_loras.empty()) {
@@ -606,7 +617,7 @@ void YaverModelEngine::run_layer_batch(uint32_t layer_idx, uint32_t kv_slot, int
     const int ffn = static_cast<int>(header_.intermediate_size);
     const int q_dim = static_cast<int>(q_dim_);
     const int kv_dim = static_cast<int>(kv_dim_);
-    const int threads = cfg_.num_threads;
+    const int threads = effective_prefill_threads(cfg_.num_threads, cpu_mode_.load(std::memory_order_acquire));
     const int nb_h = h / 32;
     const int nb_q = q_dim / 32;
     const int nb_ffn = ffn / 32;
@@ -644,7 +655,8 @@ void YaverModelEngine::run_layer_batch(uint32_t layer_idx, uint32_t kv_slot, int
                         v_batch_.data() + static_cast<size_t>(b) * kv_dim);
         compute_attention_single(layer_idx, kv_slot, lpos,
                                  q_batch_.data() + static_cast<size_t>(b) * q_dim,
-                                 attn_out_batch_.data() + static_cast<size_t>(b) * q_dim);
+                                 attn_out_batch_.data() + static_cast<size_t>(b) * q_dim,
+                                 threads);
     }
 
     // 5. Batched O projection + LoRA + residual
@@ -694,6 +706,13 @@ void YaverModelEngine::run_layer_batch(uint32_t layer_idx, uint32_t kv_slot, int
     for (size_t i = 0; i < bh; ++i) h_batch_[i] += proj_tmp_batch_[i];
 }
 
+bool YaverModelEngine::push_token_no_logits(int32_t token_id, int loop_depth) {
+    if (state_ != EngineState::READY) return false;
+    const ActiveLoraView active_loras = loras_.prepare_active_view(DynamicLoraBank::DEFAULT_SPARSE_THRESHOLD);
+    forward_token_with_loras(token_id, loop_depth, false, active_loras);
+    return true;
+}
+
 const float* YaverModelEngine::forward_token(int32_t token_id, int loop_depth, bool compute_logits) {
     if (state_ != EngineState::READY) return nullptr;
     const ActiveLoraView active_loras = loras_.prepare_active_view(DynamicLoraBank::DEFAULT_SPARSE_THRESHOLD);
@@ -706,6 +725,8 @@ const float* YaverModelEngine::forward_token_with_loras(int32_t token_id, int lo
     if (token_id < 0 || static_cast<uint32_t>(token_id) >= header_.vocab_size) {
         token_id = 0;
     }
+
+    ComputePool::BurstGuard burst(ComputePool::global());
 
     const int h = static_cast<int>(header_.hidden_size);
     const int nb_h = h / 32;
@@ -720,6 +741,15 @@ const float* YaverModelEngine::forward_token_with_loras(int32_t token_id, int lo
     uint32_t l = 0;
     while (l < header_.num_layers) {
         if (has_loop && l == header_.loop_start_layer) {
+            // Ensure KV slot 1 is caught up BEFORE pass 0 appends the current token to slot 0.
+            if (eff_T == 2) {
+                for (uint32_t jl = header_.loop_start_layer; jl < header_.loop_end_layer; ++jl) {
+                    if (kv_ring_.total_pushed(jl, 1u) < kv_ring_.total_pushed(jl, 0u)) {
+                        kv_ring_.sync_slot_from_zero(jl, 1u);
+                    }
+                }
+            }
+
             // Pass 0 with step_embed[0] on KV slot 0
             for (int i = 0; i < h; ++i) h_[i] += loop_core_.step_embed[i];
             for (uint32_t jl = header_.loop_start_layer; jl < header_.loop_end_layer; ++jl) {
@@ -784,7 +814,8 @@ const float* YaverModelEngine::forward_token_with_loras(int32_t token_id, int lo
     // Tied Q8_0 lm_head (2-row unrolled AVX2)
     quant::quantize_row_q8_0(h_norm_.data(), x_q8_.data(), h);
     quant::matvec_q8_0(embed_tokens_, x_q8_.data(), logits_.data(),
-                       static_cast<int>(header_.vocab_size), h, cfg_.num_threads);
+                       static_cast<int>(header_.vocab_size), h,
+                       effective_decode_threads(cfg_.num_threads, cpu_mode_.load(std::memory_order_acquire)));
     return logits_.data();
 }
 
@@ -797,15 +828,29 @@ const float* YaverModelEngine::forward_tokens_batch(const int32_t* token_ids, in
 
 const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* token_ids, int batch_size,
                                                                int loop_depth, bool compute_last_logits,
-                                                               const ActiveLoraView& active_loras) {
+                                                               const ActiveLoraView& active_loras,
+                                                               const std::function<bool()>* should_abort,
+                                                               bool* aborted_out) {
+    if (aborted_out) *aborted_out = false;
     if (state_ != EngineState::READY || !token_ids || batch_size <= 0) return nullptr;
     if (batch_size == 1) {
+        if (should_abort && *should_abort && (*should_abort)()) {
+            if (aborted_out) *aborted_out = true;
+            return nullptr;
+        }
         return forward_token_with_loras(token_ids[0], loop_depth, compute_last_logits, active_loras);
     }
 
+    ComputePool::BurstGuard burst(ComputePool::global());
+
+    const int pf_threads = effective_prefill_threads(cfg_.num_threads, cpu_mode_.load(std::memory_order_acquire));
     const float* last_logits = nullptr;
     int offset = 0;
     while (offset < batch_size) {
+        if (should_abort && *should_abort && (*should_abort)()) {
+            if (aborted_out) *aborted_out = true;
+            return nullptr;
+        }
         const int chunk = std::min(kPrefillBatchSize, batch_size - offset);
         const bool is_final_chunk = (offset + chunk == batch_size);
         if (chunk == 1) {
@@ -832,6 +877,15 @@ const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* to
         uint32_t l = 0;
         while (l < header_.num_layers) {
             if (has_loop && l == header_.loop_start_layer) {
+                // Ensure KV slot 1 is caught up BEFORE pass 0 appends this chunk to slot 0.
+                if (eff_T == 2) {
+                    for (uint32_t jl = header_.loop_start_layer; jl < header_.loop_end_layer; ++jl) {
+                        if (kv_ring_.total_pushed(jl, 1u) < kv_ring_.total_pushed(jl, 0u)) {
+                            kv_ring_.sync_slot_from_zero(jl, 1u);
+                        }
+                    }
+                }
+
                 for (int b = 0; b < chunk; ++b) {
                     float* hb = h_batch_.data() + static_cast<size_t>(b) * h;
                     for (int i = 0; i < h; ++i) hb[i] += loop_core_.step_embed[i];
@@ -908,7 +962,7 @@ const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* to
             const float* last_norm = h_norm_batch_.data() + static_cast<size_t>(chunk - 1) * h;
             quant::quantize_row_q8_0(last_norm, x_q8_.data(), h);
             quant::matvec_q8_0(embed_tokens_, x_q8_.data(), logits_.data(),
-                               static_cast<int>(header_.vocab_size), h, cfg_.num_threads);
+                               static_cast<int>(header_.vocab_size), h, pf_threads);
             last_logits = logits_.data();
         }
         offset += chunk;
@@ -939,9 +993,9 @@ int32_t YaverModelEngine::sample_token(float* logits, float temperature, float t
 
     if (temperature <= 0.0f) {
         int32_t best = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < V; ++i) {
-            if (logits[i] > best_v) {
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < V; ++i) {
+            if (std::isfinite(logits[i]) && logits[i] > best_v) {
                 best_v = logits[i];
                 best = i;
             }
@@ -951,43 +1005,47 @@ int32_t YaverModelEngine::sample_token(float* logits, float temperature, float t
     }
 
     const float inv_t = 1.0f / temperature;
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(static_cast<size_t>(V));
+    if (sample_cand_.size() < static_cast<size_t>(V)) {
+        sample_cand_.resize(static_cast<size_t>(V));
+    }
     for (int i = 0; i < V; ++i) {
         const float v = std::isfinite(logits[i]) ? (logits[i] * inv_t) : -1e9f;
-        cand.emplace_back(v, i);
+        sample_cand_[static_cast<size_t>(i)] = {v, i};
     }
 
+    const auto by_logit_desc = [](const auto& a, const auto& b) { return a.first > b.first; };
+    const auto cand_begin = sample_cand_.begin();
+    const auto cand_end = cand_begin + V;
     const int k = (top_k > 0 && top_k < V) ? top_k : V;
     if (k < V) {
-        std::partial_sort(cand.begin(), cand.begin() + k, cand.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-        cand.resize(static_cast<size_t>(k));
+        std::nth_element(cand_begin, cand_begin + k, cand_end, by_logit_desc);
+        std::sort(cand_begin, cand_begin + k, by_logit_desc);
     } else {
-        std::sort(cand.begin(), cand.end(),
-                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(cand_begin, cand_end, by_logit_desc);
     }
 
-    float max_l = cand[0].first;
+    float max_l = sample_cand_[0].first;
     float sum = 0.0f;
-    for (auto& p : cand) {
-        p.first = std::exp(p.first - max_l);
-        sum += p.first;
+    for (int i = 0; i < k; ++i) {
+        const float e = std::exp(sample_cand_[static_cast<size_t>(i)].first - max_l);
+        sample_cand_[static_cast<size_t>(i)].first = e;
+        sum += e;
     }
-    const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(cand.size()));
+    const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : (1.0f / static_cast<float>(k));
     float entropy = 0.0f;
-    for (auto& p : cand) {
-        p.first *= inv_sum;
-        if (p.first > 1e-12f) entropy -= p.first * std::log(p.first);
+    for (int i = 0; i < k; ++i) {
+        float& p = sample_cand_[static_cast<size_t>(i)].first;
+        p *= inv_sum;
+        if (p > 1e-12f) entropy -= p * std::log(p);
     }
     if (entropy_out) *entropy_out = entropy;
 
     // Nucleus top-p cutoff
     const float p_lim = std::clamp(top_p, 0.01f, 1.0f);
     float cum = 0.0f;
-    size_t keep = 0;
-    for (; keep < cand.size(); ++keep) {
-        cum += cand[keep].first;
+    int keep = 0;
+    for (; keep < k; ++keep) {
+        cum += sample_cand_[static_cast<size_t>(keep)].first;
         if (cum >= p_lim) {
             ++keep;
             break;
@@ -998,11 +1056,11 @@ int32_t YaverModelEngine::sample_token(float* logits, float temperature, float t
     std::uniform_real_distribution<float> dist(0.0f, cum);
     const float r = dist(rng);
     float acc = 0.0f;
-    for (size_t i = 0; i < keep; ++i) {
-        acc += cand[i].first;
-        if (acc >= r) return cand[i].second;
+    for (int i = 0; i < keep; ++i) {
+        acc += sample_cand_[static_cast<size_t>(i)].first;
+        if (acc >= r) return sample_cand_[static_cast<size_t>(i)].second;
     }
-    return cand[keep - 1].second;
+    return sample_cand_[static_cast<size_t>(keep - 1)].second;
 }
 
 GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
@@ -1029,19 +1087,37 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     std::fill(pooled_accum_.begin(), pooled_accum_.end(), 0.0f);
     pooled_count_ = 0;
 
-    // 2. Batched Prefill (populates both KV slot 0 & slot 1 for looped layers when loop core is active)
+    // 2. Batched Prefill (lazy L1 prefill on short/eco prompts; sync_slot_from_zero handles L1->L2 escalation)
+    const std::string_view signal_text = !req.user_text.empty() ? req.user_text : req.prompt_text;
+    const KvRingSnapshot pre_pf_snap = kv_ring_.snapshot_metadata();
+    const size_t pre_pf_recent_len = recent_tokens_.size();
     const auto t_pf0 = std::chrono::steady_clock::now();
-    const int pf_depth = (req.sampling.force_loop_depth == 1)
-                             ? 1
-                             : (loop_core_.valid() ? 2 : 1);
+    const bool prefill_l2 = loop_core_.valid() &&
+                            req.sampling.force_loop_depth != 1 &&
+                            (req.sampling.force_loop_depth == 2 ||
+                             cpu_mode_.load(std::memory_order_acquire) == CpuMode::TURBO ||
+                             signal_text.size() >= 64);
+    const int pf_depth = prefill_l2 ? 2 : 1;
     const ActiveLoraView prefill_loras = loras_.prepare_active_view(DynamicLoraBank::DEFAULT_SPARSE_THRESHOLD);
+    bool prefill_aborted = false;
     const float* logits = forward_tokens_batch_with_loras(
-        prompt.data(), static_cast<int>(prompt.size()), pf_depth, true, prefill_loras);
+        prompt.data(), static_cast<int>(prompt.size()), pf_depth, true, prefill_loras,
+        req.should_abort ? &req.should_abort : nullptr, &prefill_aborted);
+    if (prefill_aborted) {
+        (void)kv_ring_.rollback_to(pre_pf_snap);
+        if (recent_tokens_.size() > pre_pf_recent_len) {
+            recent_tokens_.resize(pre_pf_recent_len);
+        }
+        res.aborted = true;
+        res.prefill_aborted = true;
+        telemetry_.state = state_;
+        res.telemetry = telemetry_;
+        return res;
+    }
     const auto t_pf1 = std::chrono::steady_clock::now();
     const double pf_sec = std::max(std::chrono::duration<double>(t_pf1 - t_pf0).count(), 1e-6);
 
     // 3. Build 16 features & evaluate 3 Built-in Neural Engines (prefer raw user_text over full system prompt)
-    const std::string_view signal_text = !req.user_text.empty() ? req.user_text : req.prompt_text;
     TelemetryContext tctx;
     tctx.prompt_text = signal_text;
     tctx.is_online = req.is_online;
@@ -1108,6 +1184,10 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     float ent_sum = 0.0f;
 
     for (int step = 0; step < req.sampling.max_new_tokens; ++step) {
+        if (req.should_abort && req.should_abort()) {
+            res.aborted = true;
+            break;
+        }
         if (!logits) break;
         float ent = 0.0f;
         const int32_t next_id = sample_token(logits_.data(), eff_temp, eff_top_p,
@@ -1117,6 +1197,7 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
         ent_sum += ent;
 
         if (next_id == header_.eos_id || next_id == header_.im_end_id) {
+            forward_token_with_loras(next_id, loop_depth, false, decode_loras);
             res.stopped_on_eos = true;
             break;
         }
