@@ -12,6 +12,7 @@ models/*.safetensors
 models/*.bin
 models/*.gguf
 models/loras/*.ylora
+models/hf_bundle/
 models/hf_release/
 
 # Local runtime state & scratch

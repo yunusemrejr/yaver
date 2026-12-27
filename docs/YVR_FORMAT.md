@@ -19,7 +19,7 @@ This specification defines the exact zero-copy `mmap` binary contract shared bet
   - `embed_tokens.weight` (tied with `lm_head`): `Q8_0` (262.6M weights -> ~279 MB; high precision for 128K vocab + Turkish/multilingual + tool JSON)
   - All 36 transformer layer projections (`q, k, v, o, gate, up, down`): `Q4_0` (2.81B weights -> ~1.58 GB)
   - All RMSNorms, Looped Core tensors, and 3 Built-in Neural Engines: `F32` (< 6 MB total)
-  - All `.ylora` Dynamic LoRA matrices (`A`, `B`): `Q8_0` (~8–12 MB per rank-16 expert)
+  - All `.ylora` Dynamic LoRA matrices (`A`, `B`): `Q8_0` (`47.7 MiB` / `50,043,392 B` per rank-16 expert across all 36 layers × 7 projections with 32-element row padding)
 
 ## 3. `.yvr` File Header (4096 bytes)
 ```cpp

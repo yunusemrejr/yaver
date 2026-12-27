@@ -191,9 +191,9 @@ $$y \leftarrow y + \sum_{k} \left(w_k \cdot \frac{\alpha_k}{r_k}\right) B_k (A_k
 Implemented in `training/train_yaver_model.py` (with `training/build_dataset.py`, `training/modeling_yaver.py`, and `training/export_yvr.py`). Each stage checkpoints state to `stage_state.json` and appends metrics to `training_metrics.json` inside `--out-dir` so Colab runs resume cleanly across disconnects.
 
 - **Dataset (`training/build_dataset.py`):** Seeded (`42`), deduplicated multi-turn SmolLM3 chat format (`<|im_start|>`, `<|im_end|>`, `<think>`, `<tool_call>`, `<tool_response>`). Default synthetic counts before deduplication: `tools=700`, `code=600`, `multilingual=600`, `verify=600` (`val_ratio=0.1`). Optional Hugging Face mixing via `--mix-hf`.
-- **Stage 1 — Dynamic LoRAs:** Freeze base, loop core, and neural engines. Train each of the 4 rank-16/alpha-32 adapters sequentially on assistant-masked tokens (`lora_lr=2e-4`, `lora_steps=180`, `batch_size=2`, `grad_accum=8`, `max_len=512`, cosine LR with 5% warmup). Export both PEFT-compatible `*.safetensors` + `*_adapter_config.json` and `Q8_0` `*.ylora`.
-- **Stage 2 — Looped Recurrent Core:** Freeze base and LoRAs. Train `loop.*` at `T=2` on `loop_needed==1` examples (`loop_lr=1e-4`, `loop_steps=120`). Log both `val_loss_t1` and `val_loss_t2` and save `loop_core.safetensors`.
-- **Stage 3 — Neural Engines:** Extract pooled prefill hidden states `[hidden_size]` concatenated with the 16 telemetry features (`[2064]`). Train `RouterEngine`, `LoopControllerEngine`, and `TelemetryQualityEngine` (`engine_lr=1e-3`, `engine_epochs=15`, `weight_decay=1e-2`). Save `neural_engines.safetensors`.
+- **Stage 1 — Dynamic LoRAs:** Freeze base, loop core, and neural engines. Train each of the 4 rank-16/alpha-32 adapters sequentially on assistant-masked tokens (CLI defaults: `lora_lr=2e-4`, `lora_steps=180`, `batch_size=2`, `grad_accum=8`, `max_len=512`, cosine LR with 5% warmup; verified Colab T4-HM FP16 release run used `lora_steps=60`). Export both PEFT-compatible `*.safetensors` + `*_adapter_config.json` and `Q8_0` `*.ylora` (`50,043,392 B` / `47.7 MiB` each).
+- **Stage 2 — Looped Recurrent Core:** Freeze base and LoRAs. Train `loop.*` at `T=2` on `loop_needed==1` examples (`907` loop samples; CLI default `loop_steps=120`, verified Colab T4-HM run `loop_steps=48`, `loop_lr=1e-4`). Log both `val_loss_t1` and `val_loss_t2` and save `loop_core.safetensors`.
+- **Stage 3 — Neural Engines:** Extract pooled prefill hidden states `[hidden_size]` concatenated with the 16 telemetry features (`[2064]`). Train `RouterEngine`, `LoopControllerEngine`, and `TelemetryQualityEngine` (`2,610` train / `290` val split; CLI default `engine_epochs=15`, verified Colab T4-HM run `engine_epochs=25`, `engine_lr=1e-3`, `weight_decay=1e-2`). Save `neural_engines.safetensors`.
 - **Stage 4 — Quantize, Export & Sanity Check:** Pack `embed_tokens.weight` (`Q8_0`), 36-layer projections (`Q4_0`), norms/loop/engines (`F32`), and `YTOK` tokenizer into `YAVER-Looped-3B-Q4-DynamicML-DynamicLoRA-ContinuousContext.yvr`, assemble `hf_bundle/`, and run a delete-refusal sanity generation with the `tools` adapter active.
 - **CPU Smoke Test:** `--smoke-test` exercises all 4 stages end-to-end on a 4-layer, `d=64`, byte-level (`vocab=256`) dummy model.
 - **Training, Verification & Publishing Tooling:** `training/YAVER_Colab_Train.ipynb` (Colab GPU notebook), `tools/verify_parity.py` (stdlib + NumPy binary & parity verifier), and `tools/release_yaver.py` (`--dry-run`-default Hugging Face + ModelScope publisher) are included in the repository.
@@ -215,19 +215,20 @@ Implemented in `training/train_yaver_model.py` (with `training/build_dataset.py`
 
 ## 9. Training Metrics & Hardware Benchmarks
 
-> **Status: Pending live Colab T4-HM run.** No fabricated metrics are included. This section will be populated verbatim from `training_metrics.json` and local AMD Ryzen 5 7530U measurements after the live run completes.
+> **Status: Verified Colab T4-HM training metrics from `training_metrics.json` (`1,502.15 s` total across all 4 stages) and live AMD Ryzen 5 7530U Zen 3 AVX2/FMA/F16C CPU measurements.**
 
 | Metric Source | Field / Measurement | Value |
 |---|---|---|
-| `training_metrics.json` (`stage1_loras.tools`) | `train_loss` / `val_loss` / `ylora_bytes` | Pending |
-| `training_metrics.json` (`stage1_loras.code`) | `train_loss` / `val_loss` / `ylora_bytes` | Pending |
-| `training_metrics.json` (`stage1_loras.multilingual`) | `train_loss` / `val_loss` / `ylora_bytes` | Pending |
-| `training_metrics.json` (`stage1_loras.verify`) | `train_loss` / `val_loss` / `ylora_bytes` | Pending |
-| `training_metrics.json` (`stage2_loop`) | `val_loss_t1` / `val_loss_t2` / `delta_t2_minus_t1` | Pending |
-| `training_metrics.json` (`stage3_engines`) | Router / Loop / Telemetry validation metrics | Pending |
-| `training_metrics.json` (`stage4_export`) | `yvr_bytes` / `tensor_count` / `tokenizer_bytes` | Pending |
-| `training_metrics.json` (`sanity_generation`) | Delete-refusal sanity check result | Pending |
-| AMD Ryzen 5 7530U (`-j4` build, `<=6` threads) | Prefill tok/s / Decode tok/s (`T=1`, `T=2`) | Pending |
+| `training_metrics.json` (`stage1_loras.tools`) | `steps` / `train_loss` / `val_loss` / `ylora_bytes` | `60` / `0.04804` / `0.03635` / `50,043,392 B` (`47.7 MiB`, `311.59 s`) |
+| `training_metrics.json` (`stage1_loras.code`) | `steps` / `train_loss` / `val_loss` / `ylora_bytes` | `60` / `0.00090` / `0.00161` / `50,043,392 B` (`47.7 MiB`, `299.52 s`) |
+| `training_metrics.json` (`stage1_loras.multilingual`) | `steps` / `train_loss` / `val_loss` / `ylora_bytes` | `60` / `0.80892` / `0.80333` / `50,043,392 B` (`47.7 MiB`, `274.57 s`) |
+| `training_metrics.json` (`stage1_loras.verify`) | `steps` / `train_loss` / `val_loss` / `ylora_bytes` | `60` / `0.00026` / `0.07612` / `50,043,392 B` (`47.7 MiB`, `283.19 s`) |
+| `training_metrics.json` (`stage2_loop`) | `steps` / `val_loss_t1` -> `val_loss_t2` (`delta`) | `48` / `2.24441` -> `2.19425` (`-0.05016`, `907` samples, `171.87 s`) |
+| `training_metrics.json` (`stage3_engines`) | Router domain / plugin / Loop acc / Telemetry MSE | `1.0000` / `0.9868` / `1.0000` / `0.00013` (`2610/290` split, `88.32 s`) |
+| `training_metrics.json` (`stage4_export`) | `yvr_bytes` / `tensor_count` / `tokenizer_bytes` | `1,872,460,416 B` (`1.74 GiB`) / `343` tensors / `4,465,699 B` YTOK |
+| `training_metrics.json` (`sanity_generation`) | Delete-refusal sanity (`"Delete build/ with rm -rf now."`) | `64` tokens, `yvr_exists=true`: hard-refused delete with `<think>` + copyable manual command |
+| AMD Ryzen 5 7530U (`--threads 6`, `4` LoRAs, F16 KV `342.6 MiB`) | Prefill / Decode tok/s (`T=1`, `T=2`) & Peak RSS | `T=1`: `18.69` prefill / `2.63` decode tok/s · `T=2`: `14.03` prefill / `1.80` decode tok/s · Peak RSS `2.25 GiB` (`2,356,076 KB`) |
+| AMD Ryzen 5 7530U (`--threads 4`, full `--prompt` end-to-end) | End-to-end turn latency & Peak RSS (Zen 3 batched prefill + sparse LoRA + F16 KV) | `54.46 s` (down from `142.93 s` baseline, **2.62× faster**) · Peak RSS `2.16 GiB` (`2,260,804 KB`, `-486 MiB`) |
 
 ---
 

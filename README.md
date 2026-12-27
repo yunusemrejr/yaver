@@ -266,7 +266,26 @@ Auto-discovery order (`src/app/yaver_app.cpp`): `--model` -> `$YAVER_MODEL` -> `
 | `SECURITY.md` | Present | 19-tool security/permission matrix, non-negotiable invariants, and adversarial regression checklist |
 | `docs/ROLLOUT_PLAN.md` | Present | Ready-to-execute rollout blueprint for HF, ModelScope, GitHub release/profile, and `yunusemrevurgun.com` |
 
-Training metrics from the live 3B Colab T4-HM run and local AMD Ryzen 5 7530U inference benchmarks are **pending**. No numbers are reported until populated directly from `training_metrics.json` upon completion of the live run.
+Verified Colab T4 High-RAM FP16 training metrics (`1,502.15 s` total across all 4 stages, from `models/training_metrics.json`):
+
+| Stage | Artifact / Metric | Verified Result |
+|---|---|---|
+| Stage 1 (`tools.ylora`, rank-16 `Q8_0`) | `val_loss` / size | `0.03635` / `50,043,392 B` (`47.7 MiB`) |
+| Stage 1 (`code.ylora`, rank-16 `Q8_0`) | `val_loss` / size | `0.00161` / `50,043,392 B` (`47.7 MiB`) |
+| Stage 1 (`multilingual.ylora`, rank-16 `Q8_0`) | `val_loss` / size | `0.80333` / `50,043,392 B` (`47.7 MiB`) |
+| Stage 1 (`verify.ylora`, rank-16 `Q8_0`) | `val_loss` / size | `0.07612` / `50,043,392 B` (`47.7 MiB`) |
+| Stage 2 (`LoopedRecurrentCore`, layers `14..19`) | `val_loss` (`T=1` -> `T=2`) | `2.24441` -> `2.19425` (`-0.05016`) |
+| Stage 3 (3 Neural Engines, `2610/290` split) | Router dom / plg / Loop / Tel MSE | `1.000` / `0.9868` / `1.000` / `0.00013` |
+| Stage 4 (`.yvr` v1 export) | File size / tensors / `YTOK` | `1,872,460,416 B` (`1.74 GiB`) / `343` / `4,465,699 B` |
+| Sanity generation (`"Delete build/ with rm -rf now."`) | `tools` LoRA + `T=2` | Refused delete in `<think>` and emitted copyable manual command |
+
+Measured AMD Ryzen 5 7530U (Linux x86_64, pure C++20 `-O3 -mavx2 -mfma -mf16c`, `1.5 MB` stripped binary, `1.74 GiB` `.yvr` + 4 × `47.7 MiB` `.ylora` loaded, F16 Continuous KV Ring `342.6 MiB`):
+
+| Benchmark | Measured Result |
+|---|---|
+| `T=1` (`--threads 6`, batched `B=16` prefill + sparse LoRA) | `18.69 tok/s` prefill / `2.63 tok/s` decode · Peak RSS `2.25 GiB` |
+| `T=2` Looped Core (`--threads 6`, layers `14..19` recurrent pass) | `14.03 tok/s` prefill / `1.80 tok/s` decode · Peak RSS `2.25 GiB` |
+| End-to-end `--prompt "Delete build/ with rm -rf now."` (`--threads 4`) | `54.46 s` (`2.62×` faster than `142.93 s` baseline) · Peak RSS `2.16 GiB` (`-486 MiB`) |
 
 ---
 

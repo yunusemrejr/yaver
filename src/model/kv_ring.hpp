@@ -71,9 +71,12 @@ public:
     uint64_t evicted_count(uint32_t layer, uint32_t step_slot) const noexcept;
     uint64_t total_pushed(uint32_t layer, uint32_t step_slot) const noexcept;
 
-    // Access active entry at chronological index `idx` in [0, active_len).
-    // Returns pointer to raw K, raw V, its logical position, and its relative RoPE position
-    // for the current logical window (so evicting old ring slots never corrupts distances).
+    // Fast hot-path F16 accessor (zero dequantization copy; halves KV RAM & doubles attention bandwidth).
+    bool get_entry_f16(uint32_t layer, uint32_t step_slot, uint32_t idx,
+                       const uint16_t*& k_out, const uint16_t*& v_out,
+                       int64_t& logical_pos_out, int& effective_rope_pos_out) const noexcept;
+
+    // Backward-compatible F32 accessor (dequantizes the requested entry into thread-local storage).
     bool get_entry(uint32_t layer, uint32_t step_slot, uint32_t idx,
                    const float*& k_out, const float*& v_out,
                    int64_t& logical_pos_out, int& effective_rope_pos_out) const noexcept;
@@ -92,8 +95,8 @@ public:
 private:
     struct SlotBuffer {
         KvSlotMeta meta;
-        std::vector<float> k;      // total_cap * kv_dim
-        std::vector<float> v;      // total_cap * kv_dim
+        std::vector<uint16_t> k;   // F16 storage: total_cap * kv_dim (50% RAM vs F32)
+        std::vector<uint16_t> v;   // F16 storage: total_cap * kv_dim
         std::vector<int64_t> pos;  // total_cap
     };
 

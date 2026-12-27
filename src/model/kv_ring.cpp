@@ -1,5 +1,7 @@
 #include "model/kv_ring.hpp"
 
+#include "model/quant_avx2.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -54,8 +56,8 @@ bool ContinuousKvRing::init(const KvRingConfig& cfg) {
     slots_.resize(total_slots);
     for (auto& s : slots_) {
         s.meta = KvSlotMeta{};
-        s.k.assign(vec_elems, 0.0f);
-        s.v.assign(vec_elems, 0.0f);
+        s.k.assign(vec_elems, 0u);
+        s.v.assign(vec_elems, 0u);
         s.pos.assign(total_cap_, 0);
     }
 
@@ -121,8 +123,8 @@ void ContinuousKvRing::append(uint32_t layer, uint32_t step_slot, int64_t logica
     ++s->meta.total_pushed;
 
     const size_t off = static_cast<size_t>(phys) * kv_dim_;
-    std::memcpy(s->k.data() + off, k_raw, static_cast<size_t>(kv_dim_) * sizeof(float));
-    std::memcpy(s->v.data() + off, v_raw, static_cast<size_t>(kv_dim_) * sizeof(float));
+    quant::f32_to_f16_avx2(k_raw, s->k.data() + off, static_cast<int>(kv_dim_));
+    quant::f32_to_f16_avx2(v_raw, s->v.data() + off, static_cast<int>(kv_dim_));
     s->pos[phys] = logical_pos;
 }
 
@@ -166,9 +168,9 @@ int64_t ContinuousKvRing::oldest_ring_pos(const SlotBuffer& s) const noexcept {
     return s.pos[cfg_.sink_tokens + oldest];
 }
 
-bool ContinuousKvRing::get_entry(uint32_t layer, uint32_t step_slot, uint32_t idx,
-                                 const float*& k_out, const float*& v_out,
-                                 int64_t& logical_pos_out, int& effective_rope_pos_out) const noexcept {
+bool ContinuousKvRing::get_entry_f16(uint32_t layer, uint32_t step_slot, uint32_t idx,
+                                     const uint16_t*& k_out, const uint16_t*& v_out,
+                                     int64_t& logical_pos_out, int& effective_rope_pos_out) const noexcept {
     const SlotBuffer* s = get_slot(layer, step_slot);
     if (!s) return false;
     const uint32_t total = s->meta.sink_len + s->meta.ring_len;
@@ -190,6 +192,25 @@ bool ContinuousKvRing::get_entry(uint32_t layer, uint32_t step_slot, uint32_t id
         const int64_t rel = static_cast<int64_t>(s->meta.sink_len) + (logical_pos_out - base);
         effective_rope_pos_out = static_cast<int>(std::clamp<int64_t>(rel, 0, static_cast<int64_t>(total_cap_ * 2)));
     }
+    return true;
+}
+
+bool ContinuousKvRing::get_entry(uint32_t layer, uint32_t step_slot, uint32_t idx,
+                                 const float*& k_out, const float*& v_out,
+                                 int64_t& logical_pos_out, int& effective_rope_pos_out) const noexcept {
+    const uint16_t* kf = nullptr;
+    const uint16_t* vf = nullptr;
+    if (!get_entry_f16(layer, step_slot, idx, kf, vf, logical_pos_out, effective_rope_pos_out)) {
+        return false;
+    }
+    thread_local std::vector<float> tl_k;
+    thread_local std::vector<float> tl_v;
+    if (tl_k.size() < kv_dim_) tl_k.resize(kv_dim_);
+    if (tl_v.size() < kv_dim_) tl_v.resize(kv_dim_);
+    quant::f16_to_f32_avx2(kf, tl_k.data(), static_cast<int>(kv_dim_));
+    quant::f16_to_f32_avx2(vf, tl_v.data(), static_cast<int>(kv_dim_));
+    k_out = tl_k.data();
+    v_out = tl_v.data();
     return true;
 }
 
@@ -295,8 +316,8 @@ bool ContinuousKvRing::load_metadata(const std::string& path) {
 size_t ContinuousKvRing::memory_bytes() const noexcept {
     size_t total = 0;
     for (const auto& s : slots_) {
-        total += s.k.size() * sizeof(float);
-        total += s.v.size() * sizeof(float);
+        total += s.k.size() * sizeof(uint16_t);
+        total += s.v.size() * sizeof(uint16_t);
         total += s.pos.size() * sizeof(int64_t);
     }
     return total;

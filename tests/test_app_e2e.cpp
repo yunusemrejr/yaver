@@ -356,6 +356,7 @@ void test_cli_parse() {
 void test_self_check(const std::string& data_dir) {
     app::AppOptions opts;
     opts.data_dir = data_dir;
+    opts.model_path = data_dir + "/no_model_here.yvr";
     opts.disable_audio = true;
     opts.check_self = true;
     app::YaverApp app(opts);
@@ -376,6 +377,7 @@ void test_continuous_persistence_and_commands(const std::string& data_dir) {
     {
         app::AppOptions opts;
         opts.data_dir = data_dir;
+        opts.model_path = data_dir + "/no_model_here.yvr";
         opts.disable_audio = true;
         app::YaverApp app(opts);
         std::string err;
@@ -443,6 +445,7 @@ void test_continuous_persistence_and_commands(const std::string& data_dir) {
     {
         app::AppOptions opts;
         opts.data_dir = data_dir;
+        opts.model_path = data_dir + "/no_model_here.yvr";
         opts.disable_audio = true;
         app::YaverApp app2(opts);
         std::string err;

@@ -3,6 +3,7 @@
 #include "ml/dynamic_ml.hpp"
 #include "model/kv_ring.hpp"
 #include "model/neural_engines.hpp"
+#include "model/quant_avx2.hpp"
 #include "model/tokenizer.hpp"
 #include "model/ylora.hpp"
 #include "model/yvr_format.hpp"
@@ -150,9 +151,16 @@ public:
 
     void reset_context() noexcept;
 
+    static constexpr int kPrefillBatchSize = 16;
+
     // Single-token forward pass advancing the Continuous KV Ring by 1 logical position.
     // Returns pointer to logits buffer (length vocab_size) if compute_logits==true, else nullptr.
     const float* forward_token(int32_t token_id, int loop_depth = 1, bool compute_logits = true);
+
+    // Batched multi-token prefill sharing Q4_0 weight & LoRA reads across up to kPrefillBatchSize tokens.
+    // Mathematically matches sequential forward_token() calls (causal KV ring + relative RoPE + looped core).
+    const float* forward_tokens_batch(const int32_t* token_ids, int batch_size,
+                                      int loop_depth = 1, bool compute_last_logits = true);
 
     // Current pooled normalized hidden state (length hidden_size).
     const std::vector<float>& pooled_hidden() const noexcept { return pooled_hidden_; }
@@ -203,7 +211,17 @@ private:
     F32TensorView find_f32_tensor(std::string_view name) const;
     bool bind_backbone_tensors(std::string* err);
     void allocate_scratch();
-    void run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos);
+    void compute_attention_single(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos,
+                                  float* q_buf, float* out_buf);
+    void run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos,
+                   const ActiveLoraView& active_loras);
+    void run_layer_batch(uint32_t layer_idx, uint32_t kv_slot, int64_t pos_start, int batch_size,
+                         const ActiveLoraView& active_loras);
+    const float* forward_token_with_loras(int32_t token_id, int loop_depth, bool compute_logits,
+                                          const ActiveLoraView& active_loras);
+    const float* forward_tokens_batch_with_loras(const int32_t* token_ids, int batch_size,
+                                                 int loop_depth, bool compute_last_logits,
+                                                 const ActiveLoraView& active_loras);
 
     EngineState state_ = EngineState::UNLOADED;
     EngineConfig cfg_;
@@ -256,6 +274,23 @@ private:
     std::vector<BlockQ8_0> lora_scratch_q8_;
     std::vector<int32_t> recent_tokens_;
     float recent_loop_ema_ = 0.0f;
+
+    // Precomputed RoPE table, precomputed tanh(gate_alpha), and batched prefill scratch
+    quant::RopeTable rope_table_;
+    std::vector<float> tanh_gate_alpha_;
+    std::vector<float> h_batch_;
+    std::vector<float> h_norm_batch_;
+    std::vector<float> h_0_batch_;
+    std::vector<float> q_batch_;
+    std::vector<float> k_batch_;
+    std::vector<float> v_batch_;
+    std::vector<float> attn_out_batch_;
+    std::vector<float> gate_batch_;
+    std::vector<float> up_batch_;
+    std::vector<float> ffn_mid_batch_;
+    std::vector<float> proj_tmp_batch_;
+    std::vector<BlockQ8_0> x_q8_batch_;
+    std::vector<BlockQ8_0> ffn_q8_batch_;
 };
 
 } // namespace yaver

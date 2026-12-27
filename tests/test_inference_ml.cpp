@@ -703,6 +703,108 @@ void test_engine_kv_lora_ml() {
     CHECK(callbacks == gres.generated_tokens.size() || callbacks == gres.generated_tokens.size() + 1,
           "Streaming callback count mismatch");
 
+    // 9. Zen 3 Optimization Parity: Batched Prefill == Sequential forward_token (T=2 + LoRA + F16 KV)
+    {
+        const std::vector<int32_t> seq = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+        engine.reset_context();
+        const float* seq_lg_ptr = nullptr;
+        for (size_t i = 0; i < seq.size(); ++i) {
+            seq_lg_ptr = engine.forward_token(seq[i], 2, i + 1 == seq.size());
+        }
+        const std::vector<float> seq_logits(seq_lg_ptr, seq_lg_ptr + engine.header().vocab_size);
+        const std::vector<float> seq_pooled = engine.pooled_hidden();
+
+        engine.reset_context();
+        const float* bat_lg_ptr = engine.forward_tokens_batch(seq.data(), static_cast<int>(seq.size()), 2, true);
+        CHECK(bat_lg_ptr != nullptr, "forward_tokens_batch returned nullptr");
+        float max_logit_diff = 0.0f;
+        for (size_t i = 0; i < seq_logits.size(); ++i) {
+            max_logit_diff = std::max(max_logit_diff, std::fabs(seq_logits[i] - bat_lg_ptr[i]));
+        }
+        float max_pool_diff = 0.0f;
+        for (size_t i = 0; i < seq_pooled.size(); ++i) {
+            max_pool_diff = std::max(max_pool_diff, std::fabs(seq_pooled[i] - engine.pooled_hidden()[i]));
+        }
+        CHECK(max_logit_diff < 1e-3f, "Batched prefill logits diverged from sequential forward_token");
+        CHECK(max_pool_diff < 1e-4f, "Batched prefill pooled_hidden diverged from sequential forward_token");
+
+        // Verify sparse LoRA view prunes tiny weights (<0.05) while preserving explicit overrides
+        engine.loras().clear_all_overrides();
+        engine.loras().set_auto_weights({0.95f, 0.02f, 0.02f, 0.01f});
+        const auto sparse_view = engine.loras().prepare_active_view(0.05f);
+        CHECK(sparse_view.size() == 1, "Sparse LoRA view should prune adapters below 0.05 threshold");
+        if (engine.loras().adapter_count() >= 2) {
+            const auto snap = engine.loras().snapshot();
+            std::string pruned_name;
+            for (const auto& st : snap) {
+                if (st.weight < 0.05f) {
+                    pruned_name = st.name;
+                    break;
+                }
+            }
+            if (!pruned_name.empty()) {
+                engine.loras().set_override(pruned_name, 0.02f);
+                const auto ov_view = engine.loras().prepare_active_view(0.05f);
+                CHECK(ov_view.size() == 2, "Explicit LoRA override should bypass sparse pruning threshold");
+                engine.loras().clear_all_overrides();
+            }
+        }
+    }
+
+    // 10. Zen 3 Kernel Parity: F16C helpers, cached RopeTable, and matvec_q4_0_batch
+    {
+        std::vector<float> a(128), b(128), b_rt(128), out_f16(128, 1.0f), out_ref(128, 1.0f);
+        for (int i = 0; i < 128; ++i) {
+            a[i] = std::sin(static_cast<float>(i) * 0.13f);
+            b[i] = std::cos(static_cast<float>(i) * 0.09f);
+        }
+        std::vector<uint16_t> b_f16(128);
+        quant::f32_to_f16_avx2(b.data(), b_f16.data(), 128);
+        quant::f16_to_f32_avx2(b_f16.data(), b_rt.data(), 128);
+        const float dot_f16 = quant::vec_dot_f32_f16_avx2(a.data(), b_f16.data(), 128);
+        const float dot_ref = quant::vec_dot_f32_avx2(a.data(), b_rt.data(), 128);
+        CHECK(std::fabs(dot_f16 - dot_ref) < 1e-4f, "vec_dot_f32_f16_avx2 mismatch");
+        quant::axpy_f16_avx2(out_f16.data(), 0.37f, b_f16.data(), 128);
+        float max_axpy_err = 0.0f;
+        for (int i = 0; i < 128; ++i) {
+            out_ref[i] += 0.37f * b_rt[i];
+            max_axpy_err = std::max(max_axpy_err, std::fabs(out_f16[i] - out_ref[i]));
+        }
+        CHECK(max_axpy_err < 1e-5f, "axpy_f16_avx2 mismatch");
+
+        quant::RopeTable rtab;
+        rtab.init(256, 64, 5000000.0f);
+        std::vector<float> r_exact = a;
+        std::vector<float> r_cached = a;
+        quant::rope_apply_inplace(r_exact.data(), 2, 64, 73, 5000000.0f);
+        quant::rope_apply_cached(r_cached.data(), 2, 64, 73, rtab);
+        float max_rope_err = 0.0f;
+        for (int i = 0; i < 128; ++i) {
+            max_rope_err = std::max(max_rope_err, std::fabs(r_exact[i] - r_cached[i]));
+        }
+        CHECK(max_rope_err < 1e-5f, "rope_apply_cached mismatch vs rope_apply_inplace");
+
+        // Batched Q4_0 matvec parity (B=7 covers 4+2+1 tail paths)
+        constexpr int kOut = 67, kIn = 64, kB = 7;
+        std::vector<float> wf(kOut * kIn), xf(kB * kIn);
+        for (int i = 0; i < kOut * kIn; ++i) wf[i] = std::sin(static_cast<float>(i) * 0.07f);
+        for (int i = 0; i < kB * kIn; ++i) xf[i] = std::cos(static_cast<float>(i) * 0.11f);
+        std::vector<BlockQ4_0> wq(kOut * (kIn / 32));
+        std::vector<BlockQ8_0> xq(kB * (kIn / 32));
+        for (int r = 0; r < kOut; ++r) quant::quantize_row_q4_0(wf.data() + r * kIn, wq.data() + r * (kIn / 32), kIn);
+        for (int bi = 0; bi < kB; ++bi) quant::quantize_row_q8_0(xf.data() + bi * kIn, xq.data() + bi * (kIn / 32), kIn);
+        std::vector<float> y_bat(kB * kOut, 0.0f), y_ref(kOut, 0.0f);
+        quant::matvec_q4_0_batch(wq.data(), xq.data(), y_bat.data(), kB, kOut, kIn, 2);
+        float max_mv_err = 0.0f;
+        for (int bi = 0; bi < kB; ++bi) {
+            quant::matvec_q4_0(wq.data(), xq.data() + bi * (kIn / 32), y_ref.data(), kOut, kIn, 2);
+            for (int r = 0; r < kOut; ++r) {
+                max_mv_err = std::max(max_mv_err, std::fabs(y_bat[bi * kOut + r] - y_ref[r]));
+            }
+        }
+        CHECK(max_mv_err < 1e-4f, "matvec_q4_0_batch diverged from matvec_q4_0");
+    }
+
     engine.unload();
 
     // Clean up temporary synthetic files created inside /tmp

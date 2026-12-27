@@ -88,8 +88,17 @@ struct LoraStatus {
     bool overridden = false;
 };
 
+struct ActiveLoraItem {
+    const YloraAdapter* adapter = nullptr;
+    float eff_scale = 0.0f;
+};
+
+using ActiveLoraView = std::vector<ActiveLoraItem>;
+
 class DynamicLoraBank {
 public:
+    static constexpr float DEFAULT_SPARSE_THRESHOLD = 0.05f;
+
     bool load_adapter(const std::string& path, std::string* err = nullptr);
     size_t load_directory(const std::string& dir_path, std::vector<std::string>* errors = nullptr);
     bool unload_adapter(std::string_view name);
@@ -108,12 +117,31 @@ public:
     float get_weight(std::string_view name) const;
     std::array<float, 4> get_router_slot_weights() const;
 
-    // Parallel weighted delta injection: y += sum_k (w_k * scale_k) * B_k(A_k x)
+    // Lock-once sparse snapshot for lockless hot-path inference (prunes negligible weights < min_weight).
+    ActiveLoraView prepare_active_view(float min_weight = DEFAULT_SPARSE_THRESHOLD) const;
+
+    // Lockless parallel weighted delta injection (single token)
+    void apply_delta_view(const ActiveLoraView& view, uint32_t layer, LoraProjId proj,
+                          const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                          float* y, int out_dim,
+                          float* scratch_mid, int scratch_cap,
+                          BlockQ8_0* scratch_mid_q8, int scratch_q8_cap,
+                          int num_threads = 1) const;
+
+    // Lockless batched parallel weighted delta injection (prefill chunk, shares B reads across batch_size)
+    void apply_delta_view_batch(const ActiveLoraView& view, uint32_t layer, LoraProjId proj,
+                                const BlockQ8_0* x_q8_batch, const float* x_f32_batch,
+                                int batch_size, int in_dim,
+                                float* y_batch, int out_dim,
+                                int num_threads = 1) const;
+
+    // Backward-compatible locked convenience wrapper
     void apply_delta(uint32_t layer, LoraProjId proj,
                      const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
                      float* y, int out_dim,
                      float* scratch_mid, int scratch_cap,
-                     BlockQ8_0* scratch_mid_q8, int scratch_q8_cap) const;
+                     BlockQ8_0* scratch_mid_q8, int scratch_q8_cap,
+                     int num_threads = 1) const;
 
 private:
     struct Slot {

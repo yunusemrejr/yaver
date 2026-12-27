@@ -449,20 +449,54 @@ std::array<float, 4> DynamicLoraBank::get_router_slot_weights() const {
     return w;
 }
 
-void DynamicLoraBank::apply_delta(uint32_t layer, LoraProjId proj,
-                                  const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
-                                  float* y, int out_dim,
-                                  float* scratch_mid, int scratch_cap,
-                                  BlockQ8_0* scratch_mid_q8, int scratch_q8_cap) const {
-    if (!y || in_dim <= 0 || out_dim <= 0 || !scratch_mid || !scratch_mid_q8) return;
-
+ActiveLoraView DynamicLoraBank::prepare_active_view(float min_weight) const {
+    ActiveLoraView view;
     std::lock_guard<std::mutex> lock(mu_);
+    view.reserve(slots_.size());
+
+    const Slot* best_fallback = nullptr;
+    float best_abs_w = 0.0f;
+
     for (const auto& s : slots_) {
         if (!s.adapter) continue;
         const float w = s.effective_weight();
-        if (std::fabs(w) < 1e-6f) continue;
+        const float aw = std::fabs(w);
+        if (aw < 1e-6f) continue;
 
-        const LoraProjPair* pair = s.adapter->get(layer, proj);
+        const float eff_scale = w * s.adapter->scale();
+        if (std::fabs(eff_scale) < 1e-8f) continue;
+
+        // Always keep explicit user overrides; apply sparse threshold to auto-routed adapters.
+        if (s.overridden || aw >= min_weight) {
+            view.push_back(ActiveLoraItem{s.adapter.get(), eff_scale});
+        } else if (aw > best_abs_w) {
+            best_abs_w = aw;
+            best_fallback = &s;
+        }
+    }
+
+    // If auto weights were all nonzero but below threshold, retain the top-1 adapter.
+    if (view.empty() && best_fallback && best_fallback->adapter) {
+        const float eff = best_fallback->effective_weight() * best_fallback->adapter->scale();
+        if (std::fabs(eff) >= 1e-8f) {
+            view.push_back(ActiveLoraItem{best_fallback->adapter.get(), eff});
+        }
+    }
+    return view;
+}
+
+void DynamicLoraBank::apply_delta_view(const ActiveLoraView& view, uint32_t layer, LoraProjId proj,
+                                       const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                                       float* y, int out_dim,
+                                       float* scratch_mid, int scratch_cap,
+                                       BlockQ8_0* scratch_mid_q8, int scratch_q8_cap,
+                                       int num_threads) const {
+    if (view.empty() || !y || in_dim <= 0 || out_dim <= 0 || !scratch_mid || !scratch_mid_q8) return;
+    const int threads = yvr_clamp_threads(num_threads);
+
+    for (const auto& item : view) {
+        if (!item.adapter) continue;
+        const LoraProjPair* pair = item.adapter->get(layer, proj);
         if (!pair) continue;
 
         const auto& A = pair->A;
@@ -475,16 +509,16 @@ void DynamicLoraBank::apply_delta(uint32_t layer, LoraProjId proj,
         const int padded_rank = static_cast<int>(B.padded_cols);
         if (padded_rank > scratch_cap || (padded_rank / 32) > scratch_q8_cap) continue;
 
-        const float eff_scale = w * s.adapter->scale();
-        if (std::fabs(eff_scale) < 1e-8f) continue;
+        const float eff_scale = item.eff_scale;
 
-        // Step 1: mid = A * x
+        // Step 1: mid = A * x  (rank is small, e.g. 16)
         if (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0) && x_q8) {
             const auto* a_blocks = static_cast<const BlockQ8_0*>(A.data);
             const int nb_in = static_cast<int>(A.padded_cols / 32u);
+            const int a_dot_cols = static_cast<int>(A.padded_cols);
             for (uint32_t r = 0; r < rank; ++r) {
                 scratch_mid[r] = quant::vec_dot_q8_0_q8_0(
-                    a_blocks + static_cast<size_t>(r) * nb_in, x_q8, in_dim);
+                    a_blocks + static_cast<size_t>(r) * nb_in, x_q8, a_dot_cols);
             }
         } else if (A.dtype == static_cast<uint32_t>(YvrDType::F32) && x_f32) {
             const auto* a_f32 = static_cast<const float*>(A.data);
@@ -496,7 +530,7 @@ void DynamicLoraBank::apply_delta(uint32_t layer, LoraProjId proj,
             continue;
         }
 
-        // Step 2: y += eff_scale * B * mid
+        // Step 2: y += eff_scale * B * mid (OpenMP parallel across out_dim)
         if (B.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
             for (int r = static_cast<int>(rank); r < padded_rank; ++r) {
                 scratch_mid[r] = 0.0f;
@@ -504,18 +538,125 @@ void DynamicLoraBank::apply_delta(uint32_t layer, LoraProjId proj,
             quant::quantize_row_q8_0(scratch_mid, scratch_mid_q8, padded_rank);
             const auto* b_blocks = static_cast<const BlockQ8_0*>(B.data);
             const int nb_r = padded_rank / 32;
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
+#endif
             for (int o = 0; o < out_dim; ++o) {
                 y[o] += eff_scale * quant::vec_dot_q8_0_q8_0(
                     b_blocks + static_cast<size_t>(o) * nb_r, scratch_mid_q8, padded_rank);
             }
         } else if (B.dtype == static_cast<uint32_t>(YvrDType::F32)) {
             const auto* b_f32 = static_cast<const float*>(B.data);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
+#endif
             for (int o = 0; o < out_dim; ++o) {
                 y[o] += eff_scale * quant::vec_dot_f32_avx2(
                     b_f32 + static_cast<size_t>(o) * rank, scratch_mid, static_cast<int>(rank));
             }
         }
     }
+}
+
+void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_t layer, LoraProjId proj,
+                                             const BlockQ8_0* x_q8_batch, const float* x_f32_batch,
+                                             int batch_size, int in_dim,
+                                             float* y_batch, int out_dim,
+                                             int num_threads) const {
+    if (view.empty() || !y_batch || batch_size <= 0 || in_dim <= 0 || out_dim <= 0) return;
+    const int threads = yvr_clamp_threads(num_threads);
+
+    for (const auto& item : view) {
+        if (!item.adapter) continue;
+        const LoraProjPair* pair = item.adapter->get(layer, proj);
+        if (!pair) continue;
+
+        const auto& A = pair->A;
+        const auto& B = pair->B;
+        const uint32_t rank = A.rows;
+        if (rank == 0 || B.cols != rank || A.cols != static_cast<uint32_t>(in_dim) ||
+            B.rows != static_cast<uint32_t>(out_dim)) {
+            continue;
+        }
+        const int padded_rank = static_cast<int>(B.padded_cols);
+        const int nb_r = padded_rank / 32;
+        if (padded_rank <= 0 || padded_rank > 1024) continue;
+
+        const float eff_scale = item.eff_scale;
+        std::vector<float> mid(static_cast<size_t>(batch_size) * padded_rank, 0.0f);
+
+        // Step 1: mid[b, r] = A[r] . x[b] (shares A row across all batch_size tokens)
+        if (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0) && x_q8_batch) {
+            const auto* a_blocks = static_cast<const BlockQ8_0*>(A.data);
+            const int nb_in = static_cast<int>(A.padded_cols / 32u);
+            const int a_dot_cols = static_cast<int>(A.padded_cols);
+            for (uint32_t r = 0; r < rank; ++r) {
+                const BlockQ8_0* a_row = a_blocks + static_cast<size_t>(r) * nb_in;
+                for (int b = 0; b < batch_size; ++b) {
+                    mid[static_cast<size_t>(b) * padded_rank + r] =
+                        quant::vec_dot_q8_0_q8_0(a_row, x_q8_batch + static_cast<size_t>(b) * nb_in, a_dot_cols);
+                }
+            }
+        } else if (A.dtype == static_cast<uint32_t>(YvrDType::F32) && x_f32_batch) {
+            const auto* a_f32 = static_cast<const float*>(A.data);
+            for (uint32_t r = 0; r < rank; ++r) {
+                const float* a_row = a_f32 + static_cast<size_t>(r) * in_dim;
+                for (int b = 0; b < batch_size; ++b) {
+                    mid[static_cast<size_t>(b) * padded_rank + r] =
+                        quant::vec_dot_f32_avx2(a_row, x_f32_batch + static_cast<size_t>(b) * in_dim, in_dim);
+                }
+            }
+        } else {
+            continue;
+        }
+
+        // Step 2: y[b, o] += eff_scale * B[o] . mid[b] (shares B[o] across all batch_size tokens, OpenMP over o)
+        if (B.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
+            std::vector<BlockQ8_0> mid_q8(static_cast<size_t>(batch_size) * nb_r);
+            for (int b = 0; b < batch_size; ++b) {
+                quant::quantize_row_q8_0(mid.data() + static_cast<size_t>(b) * padded_rank,
+                                         mid_q8.data() + static_cast<size_t>(b) * nb_r,
+                                         padded_rank);
+            }
+            const auto* b_blocks = static_cast<const BlockQ8_0*>(B.data);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
+#endif
+            for (int o = 0; o < out_dim; ++o) {
+                const BlockQ8_0* b_row = b_blocks + static_cast<size_t>(o) * nb_r;
+                for (int b = 0; b < batch_size; ++b) {
+                    y_batch[static_cast<size_t>(b) * out_dim + o] +=
+                        eff_scale * quant::vec_dot_q8_0_q8_0(
+                                        b_row, mid_q8.data() + static_cast<size_t>(b) * nb_r, padded_rank);
+                }
+            }
+        } else if (B.dtype == static_cast<uint32_t>(YvrDType::F32)) {
+            const auto* b_f32 = static_cast<const float*>(B.data);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(threads) if (out_dim >= 256 && threads > 1)
+#endif
+            for (int o = 0; o < out_dim; ++o) {
+                const float* b_row = b_f32 + static_cast<size_t>(o) * rank;
+                for (int b = 0; b < batch_size; ++b) {
+                    y_batch[static_cast<size_t>(b) * out_dim + o] +=
+                        eff_scale * quant::vec_dot_f32_avx2(
+                                        b_row, mid.data() + static_cast<size_t>(b) * padded_rank,
+                                        static_cast<int>(rank));
+                }
+            }
+        }
+    }
+}
+
+void DynamicLoraBank::apply_delta(uint32_t layer, LoraProjId proj,
+                                  const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                                  float* y, int out_dim,
+                                  float* scratch_mid, int scratch_cap,
+                                  BlockQ8_0* scratch_mid_q8, int scratch_q8_cap,
+                                  int num_threads) const {
+    const ActiveLoraView view = prepare_active_view(1e-6f);
+    apply_delta_view(view, layer, proj, x_q8, x_f32, in_dim, y, out_dim,
+                     scratch_mid, scratch_cap, scratch_mid_q8, scratch_q8_cap, num_threads);
 }
 
 } // namespace yaver

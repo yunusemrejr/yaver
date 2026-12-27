@@ -54,7 +54,7 @@ RETRY_BASE_DELAY_SEC = 2.0
 REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 PENDING_SECTION_RE = re.compile(
-    r"> \*\*Status: Pending live Colab T4-HM run\.\*\*.*?(?=\n---|\n## |\Z)",
+    r"> \*\*Status: (?:Pending live Colab T4-HM run\.|Verified [^\n]+)\*\*.*?(?=\n---|\n## |\Z)",
     re.DOTALL,
 )
 HTML_METRICS_MARKER = "<!-- YAVER_METRICS_PENDING -->"
@@ -211,6 +211,12 @@ def format_metrics_table(metrics: dict[str, Any]) -> str:
         )
         rows.append(("`training_metrics.json` (`sanity_generation`)", "Delete-refusal sanity check result", sanity_val))
 
+    hw = metrics.get("hardware_benchmark")
+    if isinstance(hw, dict):
+        hw_val = ", ".join(f"{k}={_md_cell(v, max_len=40)}" for k, v in hw.items())
+        if hw_val:
+            rows.append(("AMD Ryzen 5 7530U (`-j4` build, `<=6` threads)", "Measured CPU inference & RSS", hw_val))
+
     if not rows:
         return ""
 
@@ -236,9 +242,21 @@ def render_model_card(card_text: str, metrics: dict[str, Any] | None) -> tuple[s
             if HTML_METRICS_MARKER in rendered:
                 rendered = rendered.replace(HTML_METRICS_MARKER, table.rstrip(), 1)
                 injected = True
-            elif PENDING_SECTION_RE.search(rendered):
-                rendered = PENDING_SECTION_RE.sub(lambda _: table + "\n", rendered, count=1)
-                injected = True
+            else:
+                m = PENDING_SECTION_RE.search(rendered)
+                if m:
+                    # Preserve non-training_metrics.json rows (e.g. measured hardware benchmarks)
+                    preserved = [
+                        ln for ln in m.group(0).splitlines()
+                        if ln.startswith("| ")
+                        and not ln.startswith("| Metric Source")
+                        and not ln.startswith("|---")
+                        and "`training_metrics.json`" not in ln
+                    ]
+                    if preserved and "hardware_benchmark" not in metrics:
+                        table = table.rstrip() + "\n" + "\n".join(preserved) + "\n"
+                    rendered = rendered[:m.start()] + table + "\n" + rendered[m.end():]
+                    injected = True
     rendered = ensure_modelscope_frontmatter(rendered)
     return rendered, injected
 
