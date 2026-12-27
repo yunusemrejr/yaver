@@ -93,6 +93,7 @@ struct EngineInspectInfo {
 
 struct GenerateRequest {
     std::string_view prompt_text;
+    std::string_view user_text;         // raw user turn text for Neural Engines (avoids SYSTEM_PROMPT false triggers)
     std::vector<int32_t> prompt_tokens; // used if non-empty; otherwise prompt_text is encoded
     std::string_view candidate_command; // optional command forwarded to ActionRiskClassifier
     bool is_online = false;

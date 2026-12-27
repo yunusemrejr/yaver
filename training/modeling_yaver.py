@@ -577,17 +577,26 @@ class YaverLoopedModel(nn.Module):
         if getattr(backbone, "rotary_emb", None) is None:
             return None, position_ids, cache_position, None
 
-        # Real HuggingFace SmolLM3Model path (transformers >= 4.53)
+        # Real HuggingFace SmolLM3Model path (compatible with both transformers 4.x and 5.x)
+        import inspect
         from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
-        mask_kwargs = {
+        sig_params = inspect.signature(create_causal_mask).parameters
+        mask_kwargs: Dict[str, Any] = {
             "config": self.config,
-            "input_embeds": inputs_embeds,
             "attention_mask": attention_mask,
-            "cache_position": cache_position,
-            "past_key_values": past_key_values,
             "position_ids": position_ids,
         }
+        if "inputs_embeds" in sig_params:
+            mask_kwargs["inputs_embeds"] = inputs_embeds
+        else:
+            mask_kwargs["input_embeds"] = inputs_embeds
+        if "cache" in sig_params:
+            mask_kwargs["cache"] = past_key_values
+        elif "past_key_values" in sig_params:
+            mask_kwargs["past_key_values"] = past_key_values
+        if "cache_position" in sig_params:
+            mask_kwargs["cache_position"] = cache_position
         causal_mask_mapping = {"full_attention": create_causal_mask(**mask_kwargs)}
         if getattr(backbone, "has_sliding_layers", False):
             causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
@@ -682,7 +691,7 @@ class YaverLoopedModel(nn.Module):
 
         loss = None
         if labels is not None:
-            shift_logits = logits[..., :-1, :].contiguous()
+            shift_logits = logits[..., :-1, :].float().contiguous()
             shift_labels = labels[..., 1:].contiguous()
             loss = F.cross_entropy(
                 shift_logits.view(-1, shift_logits.size(-1)),

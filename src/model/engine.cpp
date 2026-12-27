@@ -464,8 +464,11 @@ void YaverModelEngine::run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t l
     }
 
     std::fill(attn_out_.begin(), attn_out_.end(), 0.0f);
-    // Score buffer organized per query head inside kv group to reuse each rotated K across GQA heads
-    std::vector<float> group_scores(static_cast<size_t>(gqa_ratio) * seq_len, 0.0f);
+    // Reuse scratch attn_scores_ buffer across layers (zero per-token heap allocation!)
+    const size_t needed_scores = static_cast<size_t>(gqa_ratio) * seq_len;
+    if (attn_scores_.size() < needed_scores) {
+        attn_scores_.resize(needed_scores, 0.0f);
+    }
 
     for (int kvh = 0; kvh < num_kv_heads; ++kvh) {
         const int qh_base = kvh * gqa_ratio;
@@ -486,13 +489,13 @@ void YaverModelEngine::run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t l
 
             for (int g = 0; g < gqa_ratio; ++g) {
                 const float* q_h = q_.data() + static_cast<size_t>(qh_base + g) * head_dim;
-                group_scores[static_cast<size_t>(g) * seq_len + t] =
+                attn_scores_[static_cast<size_t>(g) * seq_len + t] =
                     quant::vec_dot_f32_avx2(q_h, k_use, head_dim) * inv_sqrt_hd;
             }
         }
 
         for (int g = 0; g < gqa_ratio; ++g) {
-            float* sc = group_scores.data() + static_cast<size_t>(g) * seq_len;
+            float* sc = attn_scores_.data() + static_cast<size_t>(g) * seq_len;
             quant::softmax_inplace(sc, static_cast<int>(seq_len));
             float* out_h = attn_out_.data() + static_cast<size_t>(qh_base + g) * head_dim;
             for (uint32_t t = 0; t < seq_len; ++t) {
@@ -746,20 +749,23 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     std::fill(pooled_accum_.begin(), pooled_accum_.end(), 0.0f);
     pooled_count_ = 0;
 
-    // 2. Prefill
+    // 2. Prefill (populate both KV slot 0 & slot 1 for looped layers when loop core is active)
     const auto t_pf0 = std::chrono::steady_clock::now();
     const float* logits = nullptr;
+    const int pf_depth = (req.sampling.force_loop_depth == 1)
+                             ? 1
+                             : (loop_core_.valid() ? 2 : 1);
     for (size_t i = 0; i < prompt.size(); ++i) {
         const bool need_logits = (i + 1 == prompt.size());
-        const int pf_depth = (req.sampling.force_loop_depth == 2) ? 2 : 1;
         logits = forward_token(prompt[i], pf_depth, need_logits);
     }
     const auto t_pf1 = std::chrono::steady_clock::now();
     const double pf_sec = std::max(std::chrono::duration<double>(t_pf1 - t_pf0).count(), 1e-6);
 
-    // 3. Build 16 features & evaluate 3 Built-in Neural Engines
+    // 3. Build 16 features & evaluate 3 Built-in Neural Engines (prefer raw user_text over full system prompt)
+    const std::string_view signal_text = !req.user_text.empty() ? req.user_text : req.prompt_text;
     TelemetryContext tctx;
-    tctx.prompt_text = req.prompt_text;
+    tctx.prompt_text = signal_text;
     tctx.is_online = req.is_online;
     tctx.last_tool_ok = req.last_tool_ok;
     tctx.error_streak = req.error_streak;
@@ -779,7 +785,7 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
 
     // 4. Execute all 6 DynamicML plugins in parallel
     ml::DynamicMLInput ml_in;
-    ml_in.prompt_text = req.prompt_text;
+    ml_in.prompt_text = signal_text;
     ml_in.command_text = req.candidate_command;
     ml_in.pooled_hidden = pooled_hidden_.data();
     ml_in.hidden_size = pooled_hidden_.size();

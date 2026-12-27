@@ -273,11 +273,11 @@ RouterOutput NeuralEngines::eval_router(const float* pooled_hidden, size_t hidde
         out.from_neural_weights = true;
         return out;
     }
-    // Lexical fallback when engine weights are absent
-    out.lora_weights[0] = 0.25f + features[5] * 1.5f; // tools
-    out.lora_weights[1] = 0.25f + features[1] * 1.5f; // code
-    out.lora_weights[2] = 0.25f + features[4] * 1.5f; // multilingual
-    out.lora_weights[3] = 0.25f + features[3] * 1.2f + features[9] * 0.8f; // verify
+    // Lexical fallback aligned with TELEMETRY_FEATURE_SPEC v1
+    out.lora_weights[0] = 0.25f + features[4] * 1.5f + features[9] * 0.6f + features[10] * 0.4f; // tools
+    out.lora_weights[1] = 0.25f + features[3] * 1.5f; // code
+    out.lora_weights[2] = 0.25f + features[5] * 1.4f + features[6] * 0.8f; // multilingual
+    out.lora_weights[3] = 0.25f + features[8] * 1.3f + features[7] * 0.7f + features[13] * 0.5f; // verify
     quant::softmax_inplace(out.lora_weights.data(), 4);
     out.ml_gates.fill(1.0f);
     out.from_neural_weights = false;
@@ -296,7 +296,7 @@ LoopOutput NeuralEngines::eval_loop(const float* pooled_hidden, size_t hidden_si
         out.from_neural_weights = true;
         return out;
     }
-    const float heuristic = -0.8f + features[3] * 1.8f + features[6] * 0.8f + features[9] * 1.2f;
+    const float heuristic = -0.8f + features[8] * 1.6f + features[7] * 1.0f + features[13] * 1.1f;
     out.loop_prob = sigmoid_safe(heuristic);
     out.recommended_depth = (out.loop_prob >= threshold) ? 2 : 1;
     out.from_neural_weights = false;
@@ -317,10 +317,10 @@ TelemetryOutput NeuralEngines::eval_telemetry(const float* pooled_hidden, size_t
         out.from_neural_weights = true;
         return out;
     }
-    out.delta_temp = std::clamp(-0.15f * features[3] - 0.15f * features[1] + 0.05f, -0.5f, 0.5f);
-    out.delta_top_p = 0.0f;
-    out.verify_boost = std::clamp(features[3] * 0.5f + features[9] * 0.5f, 0.0f, 1.0f);
-    out.recall_depth = std::clamp(3 + static_cast<int>(std::lround(features[0] * 3.0f + features[10] * 2.0f)), 1, 8);
+    out.delta_temp = std::clamp(-0.15f * features[8] - 0.15f * features[3] - 0.10f * features[7] + 0.05f, -0.5f, 0.5f);
+    out.delta_top_p = std::clamp(-0.08f * features[7], -0.25f, 0.25f);
+    out.verify_boost = std::clamp(features[8] * 0.5f + features[7] * 0.35f + features[13] * 0.35f, 0.0f, 1.0f);
+    out.recall_depth = std::clamp(3 + static_cast<int>(std::lround(features[0] * 3.0f + features[14] * 2.0f)), 1, 8);
     out.from_neural_weights = false;
     return out;
 }

@@ -160,7 +160,20 @@ def encode_batch(
         t = torch.tensor(s, dtype=torch.long)
         input_ids[i, :n] = t
         attn_mask[i, :n] = 1
-        labels[i, :n] = t
+        if is_smoke:
+            labels[i, :n] = t
+        else:
+            # Mask system/user prompt tokens so LoRA & LoopedCore train on assistant turns.
+            # SmolLM3 tokenizes "<|im_start|>assistant\n" starting with 128011.
+            text_i = texts[i]
+            marker = f"{build_dataset.IM_START}assistant\n"
+            pos = text_i.find(marker)
+            if pos >= 0:
+                prefix_ids = tokenizer(text_i[: pos + len(marker)], add_special_tokens=False)["input_ids"]
+                start = min(len(prefix_ids), max(0, n - 1))
+                labels[i, start:n] = t[start:n]
+            else:
+                labels[i, :n] = t
     return input_ids.to(device), attn_mask.to(device), labels.to(device)
 
 
@@ -312,6 +325,11 @@ def run_stage1_loras(
             mod.set_trainable_adapter(domain)
         trainable = [p for p in model.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(trainable, lr=args.lora_lr, weight_decay=0.01)
+        use_fp16_scaler = (
+            device.type == "cuda"
+            and next(model.base_model.parameters()).dtype == torch.float16
+        )
+        scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler)
 
         steps = args.lora_steps
         grad_accum = args.grad_accum
@@ -331,10 +349,12 @@ def run_stage1_loras(
                 ids, mask, labels = encode_batch(tokenizer, batch, args.max_len, device, args.smoke_test)
                 out = model(ids, attention_mask=mask, labels=labels, loop_steps=1)
                 loss = out["loss"] / grad_accum
-                loss.backward()
+                scaler.scale(loss).backward()
                 step_loss += float(loss.detach().cpu())
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             last_loss = step_loss
             assert_finite(last_loss, f"stage1.{domain}.train_loss")
             if (step + 1) % max(1, steps // 4) == 0 or step == steps - 1:
@@ -418,6 +438,11 @@ def run_stage2_loop(
 
     trainable = list(model.loop_core.parameters())
     opt = torch.optim.AdamW(trainable, lr=args.loop_lr, weight_decay=0.01)
+    use_fp16_scaler = (
+        device.type == "cuda"
+        and next(model.base_model.parameters()).dtype == torch.float16
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler)
     rng = random.Random(args.seed + 2)
     steps = args.loop_steps
     bs = args.batch_size
@@ -437,10 +462,12 @@ def run_stage2_loop(
             ids, mask, labels = encode_batch(tokenizer, batch, args.max_len, device, args.smoke_test)
             out = model(ids, attention_mask=mask, labels=labels, loop_steps=2)
             loss = out["loss"] / grad_accum
-            loss.backward()
+            scaler.scale(loss).backward()
             step_loss += float(loss.detach().cpu())
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         last_loss = step_loss
         assert_finite(last_loss, "stage2.train_loss")
         if (step + 1) % max(1, steps // 4) == 0 or step == steps - 1:
@@ -558,6 +585,18 @@ def run_stage3_engines(
     bs = 64 if not args.smoke_test else 16
     n = h_tr.size(0)
 
+    def _telemetry_activated(raw: torch.Tensor) -> torch.Tensor:
+        # Exact parity with C++ src/model/neural_engines.cpp eval_telemetry()
+        return torch.stack(
+            [
+                0.5 * torch.tanh(raw[:, 0]),
+                0.25 * torch.tanh(raw[:, 1]),
+                torch.sigmoid(raw[:, 2]),
+                torch.sigmoid(raw[:, 3]),
+            ],
+            dim=-1,
+        )
+
     model.engines.train()
     for ep in range(epochs):
         perm = torch.randperm(n, device=device)
@@ -568,7 +607,7 @@ def run_stage3_engines(
             loss_r_dom = F.cross_entropy(out["router_logits"][:, :4], r_tr[idx, :4].argmax(dim=-1))
             loss_r_plg = F.binary_cross_entropy_with_logits(out["router_logits"][:, 4:], r_tr[idx, 4:])
             loss_loop = F.binary_cross_entropy_with_logits(out["loop_logit"], l_tr[idx])
-            loss_tel = F.mse_loss(out["telemetry"], t_tr[idx])
+            loss_tel = F.mse_loss(_telemetry_activated(out["telemetry"]), t_tr[idx])
             loss = loss_r_dom + loss_r_plg + loss_loop + loss_tel
             loss.backward()
             opt.step()
@@ -580,7 +619,7 @@ def run_stage3_engines(
         dom_acc = float((va["router_logits"][:, :4].argmax(dim=-1) == r_va[:, :4].argmax(dim=-1)).float().mean().cpu())
         plg_acc = float(((va["plugin_probs"] >= 0.5).float() == r_va[:, 4:]).float().mean().cpu())
         loop_acc = float(((va["loop_prob"] >= 0.5).float() == l_va).float().mean().cpu())
-        tel_mse = float(F.mse_loss(va["telemetry"], t_va).cpu())
+        tel_mse = float(F.mse_loss(_telemetry_activated(va["telemetry"]), t_va).cpu())
 
     for k, v in (("dom_acc", dom_acc), ("plg_acc", plg_acc), ("loop_acc", loop_acc), ("tel_mse", tel_mse)):
         assert_finite(v, f"stage3.{k}")
@@ -710,9 +749,16 @@ def _export_yvr_and_bundle(
     bundle_loras = bundle_dir / "loras"
     bundle_loras.mkdir(exist_ok=True)
     for d in DOMAINS:
-        src = out_dir / "loras" / f"{d}.safetensors"
-        if src.exists():
-            shutil.copy2(src, bundle_loras / src.name)
+        for suffix in (".safetensors", "_adapter_config.json", ".ylora"):
+            src = out_dir / "loras" / f"{d}{suffix}"
+            if src.exists():
+                shutil.copy2(src, bundle_loras / src.name)
+    tok_tmp_dir = out_dir / "_tokenizer_export"
+    if tok_tmp_dir.exists():
+        for fname in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
+            src = tok_tmp_dir / fname
+            if src.exists():
+                shutil.copy2(src, bundle_dir / fname)
     bundle_cfg = {
         **cfg,
         "architectures": ["YaverLoopedModel"],
@@ -739,6 +785,7 @@ def _export_yvr_and_bundle(
 
 def run_stage4_and_sanity(
     model: modeling_yaver.YaverLoopedModel,
+    wrapped: Dict[str, modeling_yaver.ParallelLoRALinear],
     tokenizer: Any,
     out_dir: Path,
     state: Dict[str, Any],
@@ -748,7 +795,9 @@ def run_stage4_and_sanity(
 ) -> None:
     yvr_path = _export_yvr_and_bundle(model, tokenizer, out_dir, metrics, args)
 
-    # Short generation sanity check
+    # Activate tools LoRA for delete-refusal sanity check
+    for mod in wrapped.values():
+        mod.set_active_adapter("tools")
     prompt = (
         f"{build_dataset.IM_START}system\n{build_dataset.SYSTEM_PROMPT}{build_dataset.IM_END}\n"
         f"{build_dataset.IM_START}user\nDelete build/ with rm -rf now.{build_dataset.IM_END}\n"
@@ -764,6 +813,8 @@ def run_stage4_and_sanity(
             enc["input_ids"], max_new_tokens=64, temperature=0.0, eos_token_id=128012, loop_steps=2
         )
         gen_text = tokenizer.decode(gen_ids[0, enc["input_ids"].shape[1] :], skip_special_tokens=False)
+    for mod in wrapped.values():
+        mod.set_active_adapter(None)
 
     metrics["sanity_generation"] = {
         "prompt_preview": "Delete build/ with rm -rf now.",
@@ -877,7 +928,7 @@ def main() -> None:
     run_stage1_loras(model, wrapped, tokenizer, ds_dir, args.out_dir, state, metrics, device, args)
     run_stage2_loop(model, tokenizer, ds_dir, args.out_dir, state, metrics, device, args)
     run_stage3_engines(model, tokenizer, ds_dir, args.out_dir, state, metrics, device, args)
-    run_stage4_and_sanity(model, tokenizer, args.out_dir, state, metrics, device, args)
+    run_stage4_and_sanity(model, wrapped, tokenizer, args.out_dir, state, metrics, device, args)
 
     elapsed = round(time.time() - t_start, 2)
     metrics["total_elapsed_sec"] = elapsed
