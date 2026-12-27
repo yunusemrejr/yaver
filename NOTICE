@@ -1,0 +1,26 @@
+YAVER — Yunus's Agent for Verification, Execution and Research
+Copyright (c) 2026 Yunus Emre Vurgun
+
+All YAVER source code, C++20 inference runtime, AVX2/FMA quantization kernels,
+TUI, animated mascot assets, robotic English TTS synthesizer, DynamicML plugins,
+sandbox/bridge subsystem, continuous Jarvis memory system, training pipeline,
+Looped Transformer core extensions, Built-in Neural Engines, and Dynamic LoRA
+adapters are licensed under the MIT License (see LICENSE).
+
+Upstream Pretrained Model Attribution:
+The base weights fine-tuned to create
+YAVER-Looped-3B-Q4-DynamicML-DynamicLoRA-ContinuousContext
+are derived from HuggingFaceTB/SmolLM3-3B (https://huggingface.co/HuggingFaceTB/SmolLM3-3B),
+developed by Hugging Face and licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0).
+
+In accordance with the Apache License 2.0:
+- Original copyright and license notices are preserved.
+- Architectural modifications made for YAVER include:
+  1. Adaptive Looped Recurrent Core (layers 14-19 with step embeddings,
+     zero-initialized tanh residual gate, rank-256 loop bridge, and per-step KV slots).
+  2. Continuous Context Pre-RoPE/NoPE Attention-Sink + Sliding Ring KV adaptation.
+  3. Three Built-in Neural Metacognitive Engines (RouterEngine, LoopControllerEngine,
+     TelemetryQualityEngine).
+  4. Four parallel task-specialized Dynamic LoRA adapters (tools, code, multilingual, verify).
+  5. Mixed-precision Q4_0 / Q8_0 .yvr binary quantization for x86-64 AVX2/FMA CPUs.

@@ -1,0 +1,26 @@
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+yaver
+yaver_test*
+
+# Large model weights (distributed via Hugging Face, ModelScope, and GitHub Releases)
+models/*.yvr
+models/*.safetensors
+models/*.bin
+models/*.gguf
+models/loras/*.ylora
+models/hf_release/
+
+# Local runtime state & scratch
+.yaver_state/
+work/
+*.log
+*.tmp
+*.bak
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
