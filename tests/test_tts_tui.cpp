@@ -285,13 +285,48 @@ void test_tui_snapshots() {
         CHECK(YaverTui::utf8_visual_width(r) == 120, "Wide TUI row must be exactly 120 cols");
     }
     CHECK(wide.find("YAVER") != std::string::npos, "Wide snapshot must contain YAVER header");
+    CHECK(wide_rows[0].find("ALIEN") == std::string::npos, "Header must replace ALIEN tag");
+    CHECK(wide_rows[0].find("Yunus's Agent for Verification") != std::string::npos,
+          "Header must show YAVER subtitle");
     CHECK(wide.find("ONLINE") != std::string::npos, "Wide snapshot must show ONLINE badge");
     CHECK(wide.find("VOICE ON") != std::string::npos, "Wide snapshot must show VOICE ON badge");
     CHECK(wide.find("LOOP L2") != std::string::npos, "Wide snapshot must show LOOP L2 badge");
     CHECK(wide.find("DYNAMIC LoRA") != std::string::npos, "Wide snapshot must show Dynamic LoRA HUD");
     CHECK(wide.find("DYNAMIC ML") != std::string::npos, "Wide snapshot must show DynamicML HUD");
+    for (const char* name : {"RidgeProb", "HybridRAG", "ChaosDet", "RiskGuard", "LinUCBArm", "EpisodPCA"}) {
+        CHECK(wide.find(name) != std::string::npos, std::string("HUD must show DynamicML name: ") + name);
+    }
     CHECK(wide.find("DELETE SHIELD") != std::string::npos, "Wide snapshot must show Delete-Shield card");
     CHECK(wide.find("rm -rf build/") != std::string::npos, "Delete-Shield must show copyable command");
+    // Verify DeleteShield right-border alignment (top ┓, content ┃, bottom ┛)
+    {
+        auto strip_ansi = [](std::string_view s) {
+            std::string out;
+            for (size_t i = 0; i < s.size(); ++i) {
+                if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
+                    i += 2;
+                    while (i < s.size() && !(s[i] >= 0x40 && s[i] <= 0x7E)) ++i;
+                    continue;
+                }
+                out.push_back(s[i]);
+            }
+            return out;
+        };
+        int top_col = -1, bot_col = -1;
+        for (const auto& r : wide_rows) {
+            const std::string plain = strip_ansi(r);
+            const size_t tpos = plain.find("\xE2\x94\x93"); // ┓
+            if (tpos != std::string::npos) {
+                top_col = YaverTui::utf8_visual_width(std::string_view(plain.data(), tpos));
+            }
+            const size_t bpos = plain.find("\xE2\x94\x9B"); // ┛
+            if (bpos != std::string::npos) {
+                bot_col = YaverTui::utf8_visual_width(std::string_view(plain.data(), bpos));
+            }
+        }
+        CHECK(top_col > 0 && top_col == bot_col,
+              "DeleteShield top and bottom right borders must align exactly");
+    }
     CHECK(wide.find("255;42;157") != std::string::npos, "Wide snapshot must include mascot pink");
     CHECK(wide.find("57;255;20") != std::string::npos, "Wide snapshot must include mascot green");
     CHECK(wide.find("255;122;0") != std::string::npos, "Wide snapshot must include mascot orange");

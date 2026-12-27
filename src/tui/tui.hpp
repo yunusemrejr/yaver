@@ -28,7 +28,7 @@ struct TuiTelemetry {
     // Parallel DynamicML plugins (6 plugins)
     std::array<bool, 6> ml_plugin_active{true, true, true, true, true, true};
     std::array<std::string, 6> ml_plugin_names{
-        "RidgeIntent", "HybridRAG", "ChaosDetect", "RiskGuard", "LinUCBArm", "EpisodicPCA"
+        "RidgeProb", "HybridRAG", "ChaosDet", "RiskGuard", "LinUCBArm", "EpisodPCA"
     };
     float chaos_score = 0.0f;
 

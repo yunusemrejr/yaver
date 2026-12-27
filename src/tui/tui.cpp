@@ -916,17 +916,22 @@ std::vector<std::string> YaverTui::build_header(int cols) const {
                   static_cast<double>(telemetry_.tokens_per_sec));
     badges += std::string(kBgHeader) + kFgMuted + mem_tok + kReset;
 
-    std::string left = std::string(kBgHeader) + " " + kBold + kFgGreen + "YAVER" + kReset +
-                       std::string(kBgHeader) + " " + kBgPinkBadge + kBold + kFgDark + " ALIEN " + kReset;
+    std::string left = std::string(kBgHeader) + " " + kBold + kFgGreen + "YAVER" + kReset;
     const std::string tagline = " Yunus's Agent for Verification, Execution and Research";
     const int left_w = utf8_visual_width(left);
     const int badges_w = utf8_visual_width(badges);
     const int tag_w = utf8_visual_width(tagline);
+    const int avail_tag = cols - left_w - badges_w - 2;
 
     std::string top;
-    if (left_w + tag_w + badges_w + 2 <= cols) {
+    if (avail_tag >= tag_w) {
         const int gap = cols - (left_w + tag_w + badges_w) - 1;
         top = left + kBgHeader + kFgMuted + tagline + repeat_str(" ", gap) + badges + kBgHeader + " " + kReset;
+    } else if (avail_tag >= 12) {
+        const std::string clipped_tag = tagline.substr(0, static_cast<size_t>(avail_tag - 1)) + "\xE2\x80\xA6";
+        const int cw = utf8_visual_width(clipped_tag);
+        const int gap = std::max(1, cols - (left_w + cw + badges_w) - 1);
+        top = left + kBgHeader + kFgMuted + clipped_tag + repeat_str(" ", gap) + badges + kBgHeader + " " + kReset;
     } else if (left_w + badges_w + 2 <= cols) {
         const int gap = cols - (left_w + badges_w) - 1;
         top = left + kBgHeader + repeat_str(" ", gap) + badges + kBgHeader + " " + kReset;
@@ -1170,8 +1175,12 @@ std::vector<std::string> YaverTui::build_chat_lines(int width) const {
             }
             case MessageRole::DELETE_SHIELD: {
                 const int bw = std::max(10, width - 2);
-                const std::string hdr = msg.title.empty() ? "DELETE SHIELD — HARD BLOCKED" : msg.title;
-                const int dashes = std::max(0, bw - utf8_visual_width(hdr) - 4);
+                const std::string raw_hdr = msg.title.empty() ? "DELETE SHIELD — HARD BLOCKED" : msg.title;
+                const int max_hdr_w = std::max(1, bw - 3);
+                const std::string hdr = (utf8_visual_width(raw_hdr) > max_hdr_w)
+                    ? pad_or_clip_ansi(raw_hdr, max_hdr_w)
+                    : raw_hdr;
+                const int dashes = std::max(0, bw - utf8_visual_width(hdr) - 3);
                 lines.push_back(pad_or_clip_ansi(
                     std::string(kFgRed) + kBold + "┏━ " + hdr + " " + repeat_str("━", dashes) + "┓" + kReset, width));
                 for (const auto& wl : wrap_utf8(msg.content, std::max(6, bw - 2))) {

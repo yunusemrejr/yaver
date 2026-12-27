@@ -532,7 +532,6 @@ void YaverApp::refresh_telemetry(tui::MascotState mascot_state, std::string_view
     const auto ml_stats = engine_.dynamic_ml().statuses();
     for (size_t i = 0; i < ml_stats.size() && i < t.ml_plugin_active.size(); ++i) {
         t.ml_plugin_active[i] = ml_stats[i].enabled;
-        t.ml_plugin_names[i] = ml_stats[i].name;
     }
 
     if (memory_) {
