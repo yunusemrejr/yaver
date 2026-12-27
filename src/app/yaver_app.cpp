@@ -237,6 +237,13 @@ bool YaverApp::parse_cli(int argc, char** argv, AppOptions& out, std::string* er
             const char* v = need_val("--prompt");
             if (!v) return false;
             out.prompt = v;
+        } else if (!arg.empty() && arg[0] != '-') {
+            // Positional file/directory path from desktop launcher %F or CLI; accept gracefully.
+            std::error_code ec;
+            if (std::filesystem::is_directory(arg, ec)) {
+                std::filesystem::current_path(arg, ec);
+            }
+            continue;
         } else {
             if (err) *err = "Unknown argument: " + std::string(arg);
             return false;
@@ -1362,8 +1369,12 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             }
             if (interactive_) {
                 const auto now = std::chrono::steady_clock::now();
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_render).count() >= 60) {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_render).count() >= 50) {
                     last_render = now;
+                    tui_.poll_once(0);
+                    if (g_stop_signal || quit_requested_ || interrupted_.load(std::memory_order_acquire)) {
+                        return false;
+                    }
                     tui::MascotState ms = tui::MascotState::THINKING;
                     if (tts_.is_speaking()) {
                         ms = tui::MascotState::SPEAKING;

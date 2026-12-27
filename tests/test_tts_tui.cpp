@@ -170,6 +170,43 @@ void test_tts_synthesis_and_streaming() {
     CHECK(tts.stats().clauses_enqueued == before, "Disabled TTS must ignore new tokens");
 }
 
+void test_tts_odd_fence_inside_think_regression() {
+    RoboticTTS tts;
+    tts.set_audio_output(false);
+
+    // Odd triple-backtick inside <think> must NOT leave in_code_fence_ latched
+    // and mute subsequent English speech after </think>.
+    tts.feed_token("<think>```code\n</think> YAVER verification complete and ready.");
+    tts.flush();
+    tts.wait_idle(1000);
+    const auto st1 = tts.stats();
+    CHECK(st1.clauses_enqueued == 1,
+          "English text after </think> with odd ``` inside <think> must be enqueued");
+    CHECK(st1.clauses_synthesized == 1,
+          "English text after </think> with odd ``` inside <think> must be synthesized");
+    CHECK(st1.samples_synthesized > 0,
+          "English text after </think> with odd ``` inside <think> must produce PCM");
+
+    // Odd triple-backtick inside <tool_call> must also never mute subsequent English speech.
+    tts.feed_token("<tool_call>");
+    tts.feed_token("```json\n{\"k\":1}\n");
+    tts.feed_token("</tool_call> All tests passed.");
+    tts.flush();
+    tts.wait_idle(1000);
+    const auto st2 = tts.stats();
+    CHECK(st2.clauses_enqueued == 2,
+          "English text after </tool_call> with odd ``` inside <tool_call> must be enqueued");
+    CHECK(st2.clauses_synthesized == 2,
+          "English text after </tool_call> with odd ``` inside <tool_call> must be synthesized");
+
+    // Real fenced code blocks outside tag blocks must still be suppressed.
+    tts.feed_token("```cpp\nint main() { return 0; }\n```\n");
+    tts.flush();
+    tts.wait_idle(1000);
+    CHECK(tts.stats().clauses_enqueued == 2,
+          "Top-level fenced code blocks must still be suppressed");
+}
+
 void test_mascot_renderer() {
     const std::array<MascotState, 7> states = {
         MascotState::IDLE,
@@ -292,6 +329,7 @@ int main() {
     test_english_detector();
     test_normalizer();
     test_tts_synthesis_and_streaming();
+    test_tts_odd_fence_inside_think_regression();
     test_mascot_renderer();
     test_tui_snapshots();
 

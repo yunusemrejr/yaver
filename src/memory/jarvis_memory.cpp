@@ -721,11 +721,20 @@ int64_t JarvisMemory::record_turn_and_persist(const TurnRecord& turn) {
 
     // Every 25 lifetime turns, append a compact milestone entry to episodic_archive.md.
     if (count % 25 == 0) {
+        const fs::path archive_path = fs::path(docs_dir_) / "episodic_archive.md";
         std::string cur;
-        (void)doc_read_locked("episodic_archive.md", cur, nullptr);
+        std::error_code ec;
+        const bool exists = fs::exists(archive_path, ec);
+        if (!ec && !exists) {
+            cur = default_doc_template("episodic_archive.md");
+        } else if (!doc_read_locked("episodic_archive.md", cur, nullptr)) {
+            // Do not overwrite/truncate existing archive if read fails.
+            (void)checkpoint_locked();
+            return inserted_id;
+        }
         cur += "\n- [" + format_utc(now_ts) + "] Turn #" + std::to_string(count) +
                " (" + turn.role + "): " + sanitize_single_line(turn.content, 160) + "\n";
-        (void)util::atomic_write_file(fs::path(docs_dir_) / "episodic_archive.md", cur, nullptr, 0644);
+        (void)util::atomic_write_file(archive_path, cur, nullptr, 0644);
     }
 
     (void)checkpoint_locked();

@@ -43,9 +43,9 @@
   <path d="M104 42 L114 66 M140 34 L145 64 M172 48 L166 74"
         stroke="#FFB3E1" stroke-width="3.5" stroke-linecap="round"/>
 
-  <!-- Alien Ear Nubs -->
-  <path d="M62 136 C44 130 42 152 60 156 Z" fill="#24D90A" stroke="#0D1117" stroke-width="5.5" stroke-linejoin="round"/>
-  <path d="M194 136 C212 130 214 152 196 156 Z" fill="#24D90A" stroke="#0D1117" stroke-width="5.5" stroke-linejoin="round"/>
+  <!-- Alien Ear Nubs (seamless attachment to head contour) -->
+  <path d="M72 132 C46 126 44 152 70 156 Z" fill="#24D90A" stroke="#0D1117" stroke-width="5.5" stroke-linejoin="round"/>
+  <path d="M184 132 C210 126 212 152 186 156 Z" fill="#24D90A" stroke="#0D1117" stroke-width="5.5" stroke-linejoin="round"/>
 
   <!-- Neon Green Alien Body & Head -->
   <path d="M66 138 C64 96 90 78 128 78 C166 78 192 96 190 138 C189 166 178 186 172 204 C166 218 152 224 128 224 C104 224 90 218 84 204 C78 186 67 166 66 138 Z"

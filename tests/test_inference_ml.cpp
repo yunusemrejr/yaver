@@ -660,6 +660,16 @@ void test_engine_kv_lora_ml() {
           "git commit must be MUTATE_PERMISSION");
     CHECK(dml.risk().classify("git reset --hard HEAD~1", sc, rsn) == ml::RiskLevel::DELETE_FORBIDDEN,
           "git reset --hard must be DELETE_FORBIDDEN");
+    CHECK(dml.risk().classify("echo ok & rm -rf /tmp/x", sc, rsn) == ml::RiskLevel::DELETE_FORBIDDEN,
+          "single-& background rm -rf must be DELETE_FORBIDDEN");
+    CHECK(dml.risk().classify("echo ok 2>&1", sc, rsn) == ml::RiskLevel::SAFE_READ,
+          "2>&1 redirection must remain SAFE_READ");
+    CHECK(dml.risk().classify("echo \"a & rm\"", sc, rsn) == ml::RiskLevel::SAFE_READ,
+          "quoted & must not split into rm");
+    CHECK(dml.risk().classify("echo ok 2>&1 & rm file", sc, rsn) == ml::RiskLevel::DELETE_FORBIDDEN,
+          "single-& after 2>&1 must still split and block rm");
+    CHECK(dml.risk().classify("echo \"$(rm -rf /tmp/x)\"", sc, rsn) == ml::RiskLevel::DELETE_FORBIDDEN,
+          "double-quoted command substitution must still block rm");
     CHECK(mlout.episodic_signature.size() == 64, "PCA signature must be 64-d");
 
     // Ridge online update

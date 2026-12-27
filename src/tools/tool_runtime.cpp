@@ -303,7 +303,10 @@ bool contains_script_delete(std::string_view code) {
 }
 
 bool check_command_recursive(std::string_view command, int depth, std::string& reason_out) {
-    if (depth > 4) return false;
+    if (depth > 4) {
+        reason_out = "Blocked overly nested shell command (exceeded DeleteShield recursion depth limit)";
+        return true;
+    }
     const std::string trimmed = trim_sv(command);
     if (trimmed.empty()) return false;
 
@@ -462,17 +465,35 @@ bool has_unsafe_redirection(std::string_view cmd) {
         if (c == '\\' && !in_s) { esc = true; continue; }
         if (c == '\'' && !in_d) { in_s = !in_s; continue; }
         if (c == '"' && !in_s) { in_d = !in_d; continue; }
-        if (in_s || in_d) continue;
+        if (in_s) continue;
+        // Backticks and $(...) execute inside double quotes too.
         if (c == '`') return true;
         if (c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '(') return true;
+        if (in_d) continue;
         if ((c == '<' || c == '>') && i + 1 < cmd.size() && cmd[i + 1] == '(') return true;
         if (c == '>') {
-            // Allow benign `2>&1` and `2>/dev/null`.
+            // Allow benign `2>&1` and `2>/dev/null` only when terminated by whitespace, delimiter, or EOF.
             if (i > 0 && cmd[i - 1] == '2') {
-                const std::string_view tail = cmd.substr(i + 1);
-                if (tail.rfind("&1", 0) == 0 || tail.rfind("/dev/null", 0) == 0 ||
-                    tail.rfind(" /dev/null", 0) == 0) {
-                    continue;
+                const bool left_ok = (i == 1) || std::isspace(static_cast<unsigned char>(cmd[i - 2])) ||
+                                     cmd[i - 2] == ';' || cmd[i - 2] == '|' || cmd[i - 2] == '&';
+                if (left_ok) {
+                    auto is_end_delim = [](char ch) {
+                        return std::isspace(static_cast<unsigned char>(ch)) ||
+                               ch == ';' || ch == '|' || ch == '&';
+                    };
+                    const std::string_view tail = cmd.substr(i + 1);
+                    if (tail.rfind("&1", 0) == 0 && (tail.size() == 2 || is_end_delim(tail[2]))) {
+                        i += 2;
+                        continue;
+                    }
+                    const size_t sp = (tail.rfind(" /dev/null", 0) == 0) ? 1 : 0;
+                    if (tail.substr(sp).rfind("/dev/null", 0) == 0) {
+                        const size_t after = sp + 9; // strlen("/dev/null")
+                        if (after == tail.size() || is_end_delim(tail[after])) {
+                            i += after;
+                            continue;
+                        }
+                    }
                 }
             }
             return true;
@@ -688,12 +709,15 @@ ToolRuntime::ToolRuntime(ToolRuntimeConfig cfg)
     }
     sandbox_dir_ = (fs::path(data_dir_) / "sandbox").string();
     staged_root_ = (fs::path(sandbox_dir_) / "staged").string();
-    manifest_path_ = (fs::path(sandbox_dir_) / "manifest.json").string();
+    const fs::path bridge_dir = fs::path(data_dir_) / "bridge";
+    manifest_path_ = (bridge_dir / "manifest.json").string();
 
     fs::create_directories(sandbox_dir_, ec);
     fs::create_directories(staged_root_, ec);
+    fs::create_directories(bridge_dir, ec);
     (void)::chmod(sandbox_dir_.c_str(), 0700);
     (void)::chmod(staged_root_.c_str(), 0700);
+    (void)::chmod(bridge_dir.c_str(), 0700);
 }
 
 void ToolRuntime::set_permission_callback(PermissionCallback cb) {
@@ -830,7 +854,7 @@ bool ToolRuntime::is_read_only_command(std::string_view command) {
         "realpath", "basename", "dirname", "wc", "head", "tail", "cat", "nl", "tac",
         "less", "more", "od", "xxd", "hexdump", "strings", "md5sum", "sha1sum",
         "sha256sum", "sha512sum", "cksum", "diff", "cmp", "comm", "uniq", "cut",
-        "tr", "paste", "fold", "fmt", "column", "grep", "egrep", "fgrep", "rg", "ag",
+        "tr", "paste", "fold", "fmt", "column", "grep", "egrep", "fgrep", "ag",
         "jq", "echo", "printf", "true", "false", "test", "[", "which", "type",
         "printenv", "ps", "pgrep", "ss", "lscpu", "lsblk", "lsusb",
     };
@@ -855,10 +879,34 @@ bool ToolRuntime::is_read_only_command(std::string_view command) {
             if (ci + 2 < words.size() && (words[ci + 1] == "-v" || words[ci + 1] == "-V")) continue;
             return false;
         }
+        if (base == "rg") {
+            bool unsafe = false;
+            for (size_t j = ci + 1; j < words.size(); ++j) {
+                const std::string& w = words[j];
+                if (w == "--") break;
+                if (w == "--pre" || w.rfind("--pre=", 0) == 0 ||
+                    w == "--pre-glob" || w.rfind("--pre-glob=", 0) == 0) {
+                    unsafe = true;
+                    break;
+                }
+            }
+            if (!unsafe) continue;
+            return false;
+        }
         if (base == "sort") {
             bool unsafe = false;
             for (size_t j = ci + 1; j < words.size(); ++j) {
-                if (words[j] == "-o" || words[j].rfind("--output", 0) == 0) unsafe = true;
+                const std::string& w = words[j];
+                if (w == "--") break;
+                if (w == "-o" || w.rfind("--output", 0) == 0) {
+                    unsafe = true;
+                    break;
+                }
+                if (w.size() >= 2 && w[0] == '-' && w[1] != '-' &&
+                    w.find('o', 1) != std::string::npos) {
+                    unsafe = true;
+                    break;
+                }
             }
             if (!unsafe) continue;
             return false;
@@ -878,11 +926,18 @@ bool ToolRuntime::is_read_only_command(std::string_view command) {
         }
         if (base == "git") {
             size_t sub_i = ci + 1;
+            bool unsafe = false;
             while (sub_i < words.size() && !words[sub_i].empty() && words[sub_i][0] == '-') {
-                if (words[sub_i] == "-C" || words[sub_i] == "-c") ++sub_i;
+                const std::string& w = words[sub_i];
+                if (w == "-c" || w.rfind("-c", 0) == 0 ||
+                    w == "--config-env" || w.rfind("--config-env=", 0) == 0) {
+                    unsafe = true;
+                    break;
+                }
+                if (w == "-C") ++sub_i;
                 ++sub_i;
             }
-            if (sub_i >= words.size()) return false;
+            if (unsafe || sub_i >= words.size()) return false;
             const std::string sub = lower_ascii(words[sub_i]);
             if (sub == "status" || sub == "diff" || sub == "log" || sub == "show" ||
                 sub == "rev-parse" || sub == "describe" || sub == "ls-files" ||
@@ -923,18 +978,48 @@ bool ToolRuntime::is_read_only_command(std::string_view command) {
             bool unsafe = false;
             for (size_t j = ci + 1; j < words.size(); ++j) {
                 const std::string& w = words[j];
+                if (w == "--") break;
                 if (w == "-X" || w == "--request") {
                     if (j + 1 >= words.size()) { unsafe = true; break; }
                     const std::string m = lower_ascii(words[++j]);
                     if (m != "get" && m != "head") { unsafe = true; break; }
-                } else if (w == "-d" || w.rfind("--data", 0) == 0 ||
-                           w == "-F" || w.rfind("--form", 0) == 0 ||
-                           w == "-T" || w == "--upload-file" ||
-                           w == "-o" || w == "--output" || w == "-O" || w == "--remote-name" ||
-                           w == "-D" || w == "--dump-header" || w == "-c" || w == "--cookie-jar" ||
-                           w == "-K" || w == "--config" || w == "--json") {
+                } else if (w.rfind("--request=", 0) == 0) {
+                    const std::string m = lower_ascii(w.substr(10));
+                    if (m != "get" && m != "head") { unsafe = true; break; }
+                } else if (w.rfind("--output", 0) == 0 ||
+                           w.rfind("--data", 0) == 0 ||
+                           w.rfind("--form", 0) == 0 ||
+                           w.rfind("--upload-file", 0) == 0 ||
+                           w.rfind("--remote-name", 0) == 0 ||
+                           w.rfind("--remote-header-name", 0) == 0 ||
+                           w.rfind("--dump-header", 0) == 0 ||
+                           w.rfind("--cookie-jar", 0) == 0 ||
+                           w.rfind("--config", 0) == 0 ||
+                           w.rfind("--json", 0) == 0) {
                     unsafe = true;
                     break;
+                } else if (w.size() >= 2 && w[0] == '-' && w[1] != '-') {
+                    for (size_t k = 1; k < w.size(); ++k) {
+                        const char fc = w[k];
+                        if (fc == 'o' || fc == 'O' || fc == 'd' || fc == 'F' || fc == 'T' ||
+                            fc == 'D' || fc == 'c' || fc == 'K' || fc == 'J') {
+                            unsafe = true;
+                            break;
+                        }
+                        if (fc == 'X') {
+                            std::string m;
+                            if (k + 1 < w.size()) {
+                                m = lower_ascii(w.substr(k + 1));
+                            } else if (j + 1 < words.size()) {
+                                m = lower_ascii(words[++j]);
+                            }
+                            if (m != "get" && m != "head") {
+                                unsafe = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (unsafe) break;
                 }
             }
             if (!unsafe) continue;
@@ -1734,6 +1819,18 @@ ToolResult ToolRuntime::tool_sandbox_exec(const json::Value& args) {
         argv.push_back("-c");
         argv.push_back(cmd);
     } else {
+        PermissionRequest req;
+        req.action_type = "sandbox_exec";
+        req.target = sandbox_dir_;
+        req.preview_diff_or_cmd = cmd;
+        req.risk_reason = "Bubblewrap (bwrap) unavailable; rlimit_fallback runs host /bin/sh -c without filesystem or network isolation";
+        if (!request_permission(req)) {
+            r.denied = true;
+            r.output = "Permission denied for unisolated sandbox_exec (rlimit_fallback): " + cmd;
+            r.data["sandbox_mode"] = "rlimit_fallback";
+            r.data["sandbox_dir"] = sandbox_dir_;
+            return r;
+        }
         argv = {"/bin/sh", "-c", cmd};
     }
 

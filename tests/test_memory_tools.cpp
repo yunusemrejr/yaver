@@ -213,6 +213,37 @@ void test_delete_shield_and_permissions(const fs::path& ws, const fs::path& data
               "read-only run_terminal skips permission prompt");
     }
 
+    // Security regression checks for is_read_only_command() and DeleteShield depth limit.
+    {
+        check(!tools::ToolRuntime::is_read_only_command("echo \"$(touch x)\""),
+              "reject double-quoted $(...) in is_read_only_command");
+        check(!tools::ToolRuntime::is_read_only_command("echo \"`id`\""),
+              "reject double-quoted backticks in is_read_only_command");
+        check(!tools::ToolRuntime::is_read_only_command("ls 2>/dev/nullfoo"),
+              "reject 2>/dev/nullfoo redirection");
+        check(tools::ToolRuntime::is_read_only_command("ls 2>/dev/null"),
+              "allow benign 2>/dev/null redirection");
+        check(!tools::ToolRuntime::is_read_only_command("curl -so /tmp/x https://example.com"),
+              "reject curl combined short flag -so");
+        check(!tools::ToolRuntime::is_read_only_command("curl -sO https://example.com/a"),
+              "reject curl combined short flag -sO");
+        check(!tools::ToolRuntime::is_read_only_command("curl -X POST https://example.com"),
+              "reject curl -X POST");
+        check(!tools::ToolRuntime::is_read_only_command("rg --pre=sh x"),
+              "reject rg --pre=sh");
+        check(!tools::ToolRuntime::is_read_only_command("sort -o /tmp/out file"),
+              "reject sort -o");
+        check(!tools::ToolRuntime::is_read_only_command("git -c core.sshCommand=id status"),
+              "reject git -c");
+        check(tools::ToolRuntime::is_read_only_command("git status"),
+              "allow plain git status");
+        check(tools::ToolRuntime::is_read_only_command("curl -sL https://example.com"),
+              "allow read-only curl -sL");
+        const std::string deep_sub = "echo $(echo $(echo $(echo $(echo $(echo hi)))))";
+        const auto ds = tools::DeleteShield::check_command(deep_sub);
+        check(ds.blocked, "DeleteShield fails closed on nesting depth > 4");
+    }
+
     // Offline web_search/web_fetch return immediately without network hang.
     {
         json::Value sargs = json::Value::make_object();
@@ -301,6 +332,10 @@ void test_delete_shield_and_permissions(const fs::path& ws, const fs::path& data
         const std::string stage_id = stgr.data.get_string("stage_id");
         check(!stage_id.empty(), "bridge_stage returns stage_id");
         check(stgr.data.get_string("original_sha256").size() == 64, "bridge_stage computes SHA-256");
+        check(fs::exists(data_dir / "bridge" / "manifest.json"),
+              "bridge manifest stored outside sandbox_dir_");
+        check(!fs::exists(fs::path(rt.sandbox_dir()) / "manifest.json"),
+              "bridge manifest absent from sandbox_dir_");
 
         json::Value df = json::Value::make_object();
         df["stage_id"] = stage_id;

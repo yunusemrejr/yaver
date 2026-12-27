@@ -1095,8 +1095,8 @@ DocumentResult DocReader::read(const std::string& path, const DocReadOptions& op
         eo.max_stdout_bytes = max_b;
         eo.max_stderr_bytes = 4096;
         const std::vector<std::string> argv = (fmt == "tar.gz")
-            ? std::vector<std::string>{"tar", "-tzf", safe_path}
-            : std::vector<std::string>{"tar", "-tf", safe_path};
+            ? std::vector<std::string>{"tar", "--force-local", "-tzf", safe_path}
+            : std::vector<std::string>{"tar", "--force-local", "-tf", safe_path};
         const auto pr = util::run_exec_capture(argv, eo);
         if (!pr.spawned || pr.exit_code != 0) {
             res.error = "failed to list tar archive: " + trim_ws(pr.stderr_data);

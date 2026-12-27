@@ -1197,6 +1197,27 @@ float compute_rms(const int16_t* samples, size_t n) noexcept {
     return std::clamp(static_cast<float>(std::sqrt(acc / static_cast<double>(n)) * 2.6), 0.0f, 1.0f);
 }
 
+void reap_player_pid(pid_t pid, bool send_sigterm) noexcept {
+    if (pid <= 0) return;
+    if (send_sigterm) {
+        ::kill(pid, SIGTERM);
+    }
+    int status = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    while (true) {
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r == pid) return;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        ::usleep(10000);
+    }
+    ::kill(pid, SIGKILL);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
 } // namespace
 
 RoboticTTS::RoboticTTS() {
@@ -1472,8 +1493,10 @@ void RoboticTTS::append_filtered_stream_locked(std::string_view token) {
         }
 
         if (rem.starts_with("```")) {
-            in_code_fence_ = !in_code_fence_;
-            clause_buf_.push_back(' ');
+            if (!in_think_tag_ && !in_tool_call_tag_ && !in_tool_resp_tag_) {
+                in_code_fence_ = !in_code_fence_;
+                clause_buf_.push_back(' ');
+            }
             i += 3;
             continue;
         }
@@ -1636,19 +1659,17 @@ TTSStats RoboticTTS::stats() const {
 
 void RoboticTTS::kill_active_player() noexcept {
     int pid = -1;
-    int fd = -1;
     {
         std::lock_guard<std::mutex> plock(proc_mutex_);
         pid = active_pid_;
-        fd = active_fd_;
+        if (active_fd_ >= 0) {
+            ::close(active_fd_);
+            active_fd_ = -1;
+        }
         active_pid_ = -1;
-        active_fd_ = -1;
     }
-    if (fd >= 0) ::close(fd);
     if (pid > 0) {
-        ::kill(pid, SIGTERM);
-        int status = 0;
-        ::waitpid(pid, &status, 0);
+        reap_player_pid(static_cast<pid_t>(pid), true);
     }
 }
 
@@ -1743,26 +1764,37 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
 
     ::close(pipefd[0]);
     const int wfd = pipefd[1];
+    const int flags = ::fcntl(wfd, F_GETFL, 0);
+    if (flags >= 0) {
+        ::fcntl(wfd, F_SETFL, flags | O_NONBLOCK);
+    }
+    bool cancelled_before_start = false;
     {
         std::lock_guard<std::mutex> plock(proc_mutex_);
         if (stop_worker_.load(std::memory_order_relaxed) ||
             epoch_.load(std::memory_order_acquire) != expected_epoch) {
             ::close(wfd);
-            ::kill(pid, SIGTERM);
-            int status = 0;
-            ::waitpid(pid, &status, 0);
-            return;
+            cancelled_before_start = true;
+        } else {
+            active_pid_ = static_cast<int>(pid);
+            active_fd_ = wfd;
         }
-        active_pid_ = static_cast<int>(pid);
-        active_fd_ = wfd;
+    }
+    if (cancelled_before_start) {
+        reap_player_pid(pid, true);
+        return;
     }
 
-    // Stream 20 ms chunks so TUI mouth/eye equalizer animates smoothly in sync
+    // Stream 20 ms chunks so TUI mouth/eye equalizer animates smoothly in sync.
+    // Guard every write under proc_mutex_ on an O_NONBLOCK pipe so kill_active_player()
+    // can never close active_fd_ concurrently (preventing FD-reuse writes) or deadlock.
     constexpr size_t kChunkSamples = 441u;
     size_t offset = 0;
+    bool cancelled = false;
     while (offset < pcm.size()) {
         if (stop_worker_.load(std::memory_order_relaxed) ||
             epoch_.load(std::memory_order_acquire) != expected_epoch) {
+            cancelled = true;
             break;
         }
         const size_t n = std::min(kChunkSamples, pcm.size() - offset);
@@ -1772,39 +1804,78 @@ void RoboticTTS::play_pcm_pipe(const std::vector<int16_t>& pcm, uint64_t expecte
         size_t bytes_left = n * sizeof(int16_t);
         bool write_ok = true;
         while (bytes_left > 0) {
-            if (epoch_.load(std::memory_order_acquire) != expected_epoch) {
+            if (stop_worker_.load(std::memory_order_relaxed) ||
+                epoch_.load(std::memory_order_acquire) != expected_epoch) {
+                cancelled = true;
                 write_ok = false;
                 break;
             }
-            const ssize_t wr = ::write(wfd, ptr, bytes_left);
-            if (wr <= 0) {
-                if (wr < 0 && errno == EINTR) continue;
-                write_ok = false;
-                break;
+            bool need_wait = false;
+            {
+                std::lock_guard<std::mutex> plock(proc_mutex_);
+                if (active_pid_ != static_cast<int>(pid) || active_fd_ < 0) {
+                    cancelled = true;
+                    write_ok = false;
+                    break;
+                }
+                const ssize_t wr = ::write(active_fd_, ptr, bytes_left);
+                if (wr > 0) {
+                    ptr += wr;
+                    bytes_left -= static_cast<size_t>(wr);
+                } else if (wr == 0) {
+                    write_ok = false;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    need_wait = true;
+                } else {
+                    write_ok = false;
+                    break;
+                }
             }
-            ptr += wr;
-            bytes_left -= static_cast<size_t>(wr);
+            if (need_wait) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
         }
         if (!write_ok) break;
         offset += n;
     }
 
-    // Cleanly reap child if still owned by us
-    int owned_pid = -1;
-    int owned_fd = -1;
+    // Close pipe write end so player receives EOF and can drain remaining audio.
+    // Keep active_pid_ registered until reaped so kill_active_player() can interrupt drain.
     {
         std::lock_guard<std::mutex> plock(proc_mutex_);
-        if (active_pid_ == static_cast<int>(pid)) {
-            owned_pid = active_pid_;
-            owned_fd = active_fd_;
-            active_pid_ = -1;
+        if (active_pid_ == static_cast<int>(pid) && active_fd_ >= 0) {
+            ::close(active_fd_);
             active_fd_ = -1;
         }
     }
-    if (owned_fd >= 0) ::close(owned_fd);
-    if (owned_pid > 0) {
-        int status = 0;
-        ::waitpid(owned_pid, &status, 0);
+
+    // Wait cleanly for player exit (escalating immediately if cancelled).
+    while (true) {
+        int pid_to_kill = -1;
+        {
+            std::lock_guard<std::mutex> plock(proc_mutex_);
+            if (active_pid_ != static_cast<int>(pid)) break;
+            int status = 0;
+            const pid_t r = ::waitpid(pid, &status, WNOHANG);
+            if (r == pid || (r < 0 && errno != EINTR)) {
+                active_pid_ = -1;
+                break;
+            }
+            if (cancelled ||
+                stop_worker_.load(std::memory_order_relaxed) ||
+                epoch_.load(std::memory_order_acquire) != expected_epoch) {
+                pid_to_kill = active_pid_;
+                active_pid_ = -1;
+            }
+        }
+        if (pid_to_kill > 0) {
+            reap_player_pid(static_cast<pid_t>(pid_to_kill), true);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     current_level_.store(0.0f, std::memory_order_relaxed);
 }

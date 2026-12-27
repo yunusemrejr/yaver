@@ -42,19 +42,49 @@ std::string to_lower_str(std::string_view s) {
 std::vector<std::string_view> split_shell_segments(std::string_view cmd) {
     std::vector<std::string_view> segs;
     size_t start = 0;
+    bool in_single = false;
+    bool in_double = false;
     for (size_t i = 0; i < cmd.size(); ++i) {
         const char c = cmd[i];
-        if (c == ';' || c == '|' || c == '\n' || c == '`') {
-            if (i > start) segs.push_back(cmd.substr(start, i - start));
-            start = i + 1;
-        } else if (c == '&' && i + 1 < cmd.size() && cmd[i + 1] == '&') {
-            if (i > start) segs.push_back(cmd.substr(start, i - start));
+        if (in_single) {
+            if (c == '\'') in_single = false;
+            continue;
+        }
+        if (c == '\\' && i + 1 < cmd.size()) {
             ++i;
-            start = i + 1;
-        } else if (c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '(') {
+            continue;
+        }
+        if (c == '"') {
+            in_double = !in_double;
+            continue;
+        }
+        if (!in_double && c == '\'') {
+            in_single = true;
+            continue;
+        }
+        if (c == '`' || (c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '(')) {
             if (i > start) segs.push_back(cmd.substr(start, i - start));
-            ++i;
+            if (c == '$') ++i;
             start = i + 1;
+            continue;
+        }
+        if (in_double) continue;
+        if (c == ';' || c == '|' || c == '\n') {
+            if (i > start) segs.push_back(cmd.substr(start, i - start));
+            start = i + 1;
+        } else if (c == '&') {
+            if (i + 1 < cmd.size() && cmd[i + 1] == '&') {
+                if (i > start) segs.push_back(cmd.substr(start, i - start));
+                ++i;
+                start = i + 1;
+            } else if ((i > 0 && cmd[i - 1] == '>') ||
+                       (i + 1 < cmd.size() && cmd[i + 1] == '>')) {
+                // Preserve shell redirections like 2>&1, >&2, &>.
+                continue;
+            } else {
+                if (i > start) segs.push_back(cmd.substr(start, i - start));
+                start = i + 1;
+            }
         }
     }
     if (start < cmd.size()) segs.push_back(cmd.substr(start));

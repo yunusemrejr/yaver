@@ -17,4 +17,5 @@ if [[ "${need_build}" -eq 1 ]]; then
     make -C "${SCRIPT_DIR}" -j4
 fi
 
+export COLORTERM="${COLORTERM:-truecolor}"
 exec "${BIN}" "$@"

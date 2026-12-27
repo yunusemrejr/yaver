@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <poll.h>
@@ -20,9 +22,102 @@ namespace yaver::tui {
 namespace {
 
 volatile sig_atomic_t g_sigwinch = 0;
+volatile sig_atomic_t g_tty_active = 0;
+termios g_saved_termios{};
+bool g_atexit_registered = false;
+bool g_sigterm_installed = false;
+bool g_sighup_installed = false;
+struct sigaction g_prev_sigterm{};
+struct sigaction g_prev_sighup{};
+
+constexpr const char kExitSeq[] = "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l";
+constexpr size_t kExitSeqLen = sizeof(kExitSeq) - 1;
 
 void handle_sigwinch(int) noexcept {
     g_sigwinch = 1;
+}
+
+void restore_tty_async_safe() noexcept {
+    if (!g_tty_active) return;
+    g_tty_active = 0;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+
+    size_t rem = kExitSeqLen;
+    const char* p = kExitSeq;
+    while (rem > 0) {
+        const ssize_t w = ::write(STDOUT_FILENO, p, rem);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        p += w;
+        rem -= static_cast<size_t>(w);
+    }
+    ::tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_termios);
+}
+
+void restore_tty_atexit() noexcept {
+    restore_tty_async_safe();
+}
+
+void handle_fatal_term_signal(int sig) noexcept {
+    const int saved_errno = errno;
+    restore_tty_async_safe();
+
+    const struct sigaction* prev = (sig == SIGTERM && g_sigterm_installed) ? &g_prev_sigterm :
+                                   (sig == SIGHUP  && g_sighup_installed)  ? &g_prev_sighup  : nullptr;
+    if (prev && !(prev->sa_flags & SA_SIGINFO) &&
+        prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN &&
+        prev->sa_handler != handle_fatal_term_signal) {
+        prev->sa_handler(sig);
+        errno = saved_errno;
+        return;
+    }
+
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    ::sigaction(sig, &dfl, nullptr);
+    ::raise(sig);
+    errno = saved_errno;
+}
+
+void install_tty_safety_handlers() noexcept {
+    if (!g_atexit_registered) {
+        if (std::atexit(restore_tty_atexit) == 0) {
+            g_atexit_registered = true;
+        }
+    }
+
+    struct sigaction old_act{};
+    struct sigaction new_act{};
+    new_act.sa_handler = handle_fatal_term_signal;
+    sigemptyset(&new_act.sa_mask);
+    new_act.sa_flags = 0;
+
+    if (!g_sigterm_installed && ::sigaction(SIGTERM, nullptr, &old_act) == 0 &&
+        old_act.sa_handler != SIG_IGN) {
+        if (::sigaction(SIGTERM, &new_act, &g_prev_sigterm) == 0) {
+            g_sigterm_installed = true;
+        }
+    }
+    if (!g_sighup_installed && ::sigaction(SIGHUP, nullptr, &old_act) == 0 &&
+        old_act.sa_handler != SIG_IGN) {
+        if (::sigaction(SIGHUP, &new_act, &g_prev_sighup) == 0) {
+            g_sighup_installed = true;
+        }
+    }
+}
+
+void remove_tty_safety_handlers() noexcept {
+    if (g_sigterm_installed) {
+        ::sigaction(SIGTERM, &g_prev_sigterm, nullptr);
+        g_sigterm_installed = false;
+    }
+    if (g_sighup_installed) {
+        ::sigaction(SIGHUP, &g_prev_sighup, nullptr);
+        g_sighup_installed = false;
+    }
 }
 
 // Palette (matches assets/yaver.svg & canonical brand colors)
@@ -369,6 +464,11 @@ bool YaverTui::start() {
 
     if (::tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
 
+    g_saved_termios = *orig_termios_;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    g_tty_active = 1;
+    install_tty_safety_handlers();
+
     struct sigaction sa{};
     sa.sa_handler = handle_sigwinch;
     sigemptyset(&sa.sa_mask);
@@ -396,13 +496,15 @@ void YaverTui::stop() {
         }
         return;
     }
-    const char* exit_seq = "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l";
-    write_all_stdout(exit_seq, std::strlen(exit_seq));
+    g_tty_active = 0;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    write_all_stdout(kExitSeq, kExitSeqLen);
 
     if (has_orig_termios_ && orig_termios_) {
         ::tcsetattr(STDIN_FILENO, TCSAFLUSH, orig_termios_);
         has_orig_termios_ = false;
     }
+    remove_tty_safety_handlers();
     delete orig_termios_;
     orig_termios_ = nullptr;
     active_ = false;
@@ -638,6 +740,21 @@ void YaverTui::handle_key_byte(unsigned char c) {
             permission_.active = false;
             dirty_ = true;
             if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
+            return;
+        }
+        if (c == 0x03) { // Ctrl+C denies modal and interrupts cleanly
+            permission_.active = false;
+            dirty_ = true;
+            if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
+            if (callbacks_.on_interrupt) callbacks_.on_interrupt();
+            return;
+        }
+        if (c == 0x11) { // Ctrl+Q denies modal and quits cleanly
+            permission_.active = false;
+            active_ = false;
+            dirty_ = true;
+            if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
+            if (callbacks_.on_quit) callbacks_.on_quit();
             return;
         }
         return;

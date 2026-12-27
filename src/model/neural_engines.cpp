@@ -150,7 +150,7 @@ NeuralEngines::build_features(const TelemetryContext& ctx) {
         "contradict", "edge case", "invariant", "root cause", "hallucinat",
         "validate", "audit", "alignment", "offset", "bound", "why ",
         "kan\xc4\xb1" "tla", "do\xc4\x9f" "rula", "tutars\xc4\xb1" "z",
-        "pr\xc3\xbc" "f", "v\xc3\xa9" "rif", "verifica"
+        "pr\xc3\xbc" "fe", "v\xc3\xa9" "rifie", "verifica"
     };
     static constexpr const char* kDeleteMarkers[] = {
         "rm ", "rm -", "delete", "wipe", "unlink", "rmdir", "shred", "truncate",
