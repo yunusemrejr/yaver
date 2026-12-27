@@ -176,19 +176,17 @@ def cosine_lr(step: int, total_steps: int, base_lr: float, min_ratio: float = 0.
 
 
 def _quantize_q8_0_ylora(arr: np.ndarray) -> bytes:
-    """Pack a LoRA matrix as Q8_0 matching docs/YVR_FORMAT.md.
+    """Pack a 2D LoRA matrix as row-aligned Q8_0 matching src/model/ylora.cpp.
 
-    Note: export_yvr.quantize_q8_0 asserts last_dim % 32 == 0. For .ylora A [rank, in_dim]
-    in_dim is always divisible by 32. For .ylora B [out_dim, rank] when rank=16, we reshape
-    flat into (-1, 32) so export_yvr.quantize_q8_0 emits exact (out_dim*rank//32)*34 bytes
-    while preserving declared shape [out_dim, rank] in YvrTensorEntry.
+    Each row is zero-padded along the innermost dimension to a multiple of 32
+    (e.g., B [out_dim, 16] -> [out_dim, 32], 1 block per row) while preserving
+    the logical shape [out_dim, rank] in YvrTensorEntry.
     """
     w = np.ascontiguousarray(arr, dtype=np.float32)
-    if w.shape[-1] % 32 == 0:
-        return export_yvr.quantize_q8_0(w)
-    if w.size % 32 != 0:
-        raise ValueError(f"Q8_0 tensor element count {w.size} (shape {w.shape}) not divisible by 32")
-    return export_yvr.quantize_q8_0(w.reshape(-1, 32))
+    rem = w.shape[-1] % 32
+    if rem != 0:
+        w = np.pad(w, ((0, 0), (0, 32 - rem)), mode="constant", constant_values=0.0)
+    return export_yvr.quantize_q8_0(w)
 
 
 def _export_single_lora(
