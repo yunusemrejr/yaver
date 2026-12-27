@@ -131,7 +131,7 @@ Binary byte-level BPE payload:
   - `uint32_t tensor_count`
   - `uint64_t tensor_index_offset`
   - `uint64_t tensor_data_offset`
-  - `uint8_t reserved[512 - 216]`
+  - `uint8_t reserved[512 - 220]`
 - Tensor entries use `YvrTensorEntry`:
   - `L{i}.{proj}.A` (`Q8_0`, `[rank, in_dim]`)
   - `L{i}.{proj}.B` (`Q8_0`, `[out_dim, rank]`)

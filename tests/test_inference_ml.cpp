@@ -1,0 +1,716 @@
+#include "ml/dynamic_ml.hpp"
+#include "model/engine.hpp"
+#include "model/kv_ring.hpp"
+#include "model/neural_engines.hpp"
+#include "model/quant_avx2.hpp"
+#include "model/tokenizer.hpp"
+#include "model/ylora.hpp"
+#include "model/yvr_format.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace yaver;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                                       \
+    do {                                                                                       \
+        if (!(cond)) {                                                                         \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " << (msg) << "\n";    \
+            ++g_failures;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+void append_pad64(std::vector<uint8_t>& buf) {
+    const size_t rem = buf.size() % 64u;
+    if (rem != 0) buf.resize(buf.size() + (64u - rem), 0u);
+}
+
+void append_u16(std::vector<uint8_t>& buf, uint16_t v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 2);
+}
+
+void append_u32(std::vector<uint8_t>& buf, uint32_t v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    buf.insert(buf.end(), p, p + 4);
+}
+
+std::vector<uint8_t> make_f32_bytes(const std::vector<float>& v) {
+    std::vector<uint8_t> out(v.size() * sizeof(float));
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+std::vector<uint8_t> make_q8_bytes(const std::vector<float>& v, int cols) {
+    const int rows = static_cast<int>(v.size()) / cols;
+    const int nb = cols / 32;
+    std::vector<BlockQ8_0> blocks(static_cast<size_t>(rows) * nb);
+    for (int r = 0; r < rows; ++r) {
+        quant::quantize_row_q8_0(v.data() + static_cast<size_t>(r) * cols,
+                                 blocks.data() + static_cast<size_t>(r) * nb, cols);
+    }
+    std::vector<uint8_t> out(blocks.size() * sizeof(BlockQ8_0));
+    std::memcpy(out.data(), blocks.data(), out.size());
+    return out;
+}
+
+std::vector<uint8_t> make_q8_bytes_padded(const std::vector<float>& v, int rows, int cols) {
+    const int padded_cols = ((cols + 31) / 32) * 32;
+    const int nb = padded_cols / 32;
+    std::vector<float> tmp(padded_cols, 0.0f);
+    std::vector<BlockQ8_0> blocks(static_cast<size_t>(rows) * nb);
+    for (int r = 0; r < rows; ++r) {
+        std::fill(tmp.begin(), tmp.end(), 0.0f);
+        std::memcpy(tmp.data(), v.data() + static_cast<size_t>(r) * cols,
+                    static_cast<size_t>(cols) * sizeof(float));
+        quant::quantize_row_q8_0(tmp.data(), blocks.data() + static_cast<size_t>(r) * nb, padded_cols);
+    }
+    std::vector<uint8_t> out(blocks.size() * sizeof(BlockQ8_0));
+    std::memcpy(out.data(), blocks.data(), out.size());
+    return out;
+}
+
+std::vector<uint8_t> make_q4_bytes(const std::vector<float>& v, int cols) {
+    const int rows = static_cast<int>(v.size()) / cols;
+    const int nb = cols / 32;
+    std::vector<BlockQ4_0> blocks(static_cast<size_t>(rows) * nb);
+    for (int r = 0; r < rows; ++r) {
+        quant::quantize_row_q4_0(v.data() + static_cast<size_t>(r) * cols,
+                                 blocks.data() + static_cast<size_t>(r) * nb, cols);
+    }
+    std::vector<uint8_t> out(blocks.size() * sizeof(BlockQ4_0));
+    std::memcpy(out.data(), blocks.data(), out.size());
+    return out;
+}
+
+struct SynthTensor {
+    std::string name;
+    YvrDType dtype;
+    std::vector<uint32_t> shape;
+    std::vector<uint8_t> data;
+};
+
+YvrTensorEntry make_entry(const SynthTensor& t, uint64_t offset) {
+    YvrTensorEntry e{};
+    std::strncpy(e.name, t.name.c_str(), sizeof(e.name) - 1);
+    e.dtype = static_cast<uint32_t>(t.dtype);
+    e.ndim = static_cast<uint32_t>(t.shape.size());
+    for (size_t i = 0; i < t.shape.size() && i < 4; ++i) e.shape[i] = t.shape[i];
+    e.offset = offset;
+    e.nbytes = t.data.size();
+    return e;
+}
+
+std::vector<uint8_t> build_test_ytok(uint32_t vocab_size) {
+    std::vector<std::string> vocab(vocab_size);
+    for (uint32_t b = 0; b < 256 && b < vocab_size; ++b) {
+        vocab[b].assign(1, static_cast<char>(b));
+    }
+    // Merged tokens: "ab" -> 256, "abc" -> 257, "ğ" (UTF-8 C4 9F) -> 258
+    vocab[256] = "ab";
+    vocab[257] = "abc";
+    vocab[258] = "\xC4\x9F";
+    // Special tokens
+    vocab[259] = "<|bos|>";
+    vocab[260] = "<|im_start|>";
+    vocab[261] = "<|im_end|>";
+    vocab[262] = "<think>";
+
+    struct Merge { uint32_t l, r, m; };
+    std::vector<Merge> merges = {
+        {static_cast<uint32_t>('a'), static_cast<uint32_t>('b'), 256},
+        {256, static_cast<uint32_t>('c'), 257},
+        {0xC4u, 0x9Fu, 258},
+    };
+    std::vector<std::pair<uint32_t, std::string>> specials = {
+        {259, "<|bos|>"},
+        {260, "<|im_start|>"},
+        {261, "<|im_end|>"},
+        {262, "<think>"},
+    };
+
+    std::vector<uint8_t> buf;
+    append_u32(buf, YVR_TOKENIZER_MAGIC);
+    append_u32(buf, vocab_size);
+    append_u32(buf, static_cast<uint32_t>(merges.size()));
+    append_u32(buf, static_cast<uint32_t>(specials.size()));
+    for (const auto& s : vocab) {
+        append_u16(buf, static_cast<uint16_t>(s.size()));
+        buf.insert(buf.end(), s.begin(), s.end());
+    }
+    for (const auto& m : merges) {
+        append_u32(buf, m.l);
+        append_u32(buf, m.r);
+        append_u32(buf, m.m);
+    }
+    for (const auto& sp : specials) {
+        append_u32(buf, sp.first);
+        append_u16(buf, static_cast<uint16_t>(sp.second.size()));
+        buf.insert(buf.end(), sp.second.begin(), sp.second.end());
+    }
+    return buf;
+}
+
+std::vector<float> rand_vec(size_t n, float scale, std::mt19937& rng) {
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> v(n);
+    for (auto& x : v) x = dist(rng);
+    return v;
+}
+
+bool write_synthetic_yvr(const std::string& path, uint32_t vocab = 288, uint32_t h = 64,
+                         uint32_t ffn = 128, uint32_t layers = 4, uint32_t heads = 2,
+                         uint32_t kv_heads = 1, uint32_t head_dim = 32) {
+    std::mt19937 rng(42);
+    const uint32_t q_dim = heads * head_dim;
+    const uint32_t kv_dim = kv_heads * head_dim;
+    const uint32_t bridge_dim = 16;
+    const uint32_t eng_in = h + 16;
+
+    std::vector<SynthTensor> tensors;
+    tensors.push_back({"embed_tokens.weight", YvrDType::Q8_0, {vocab, h},
+                       make_q8_bytes(rand_vec(static_cast<size_t>(vocab) * h, 0.08f, rng), h)});
+    tensors.push_back({"norm.weight", YvrDType::F32, {h},
+                       make_f32_bytes(std::vector<float>(h, 1.0f))});
+
+    for (uint32_t i = 0; i < layers; ++i) {
+        const std::string p = "L" + std::to_string(i) + ".";
+        tensors.push_back({p + "in_norm", YvrDType::F32, {h},
+                           make_f32_bytes(std::vector<float>(h, 1.0f))});
+        tensors.push_back({p + "post_norm", YvrDType::F32, {h},
+                           make_f32_bytes(std::vector<float>(h, 1.0f))});
+        tensors.push_back({p + "q_proj", YvrDType::Q4_0, {q_dim, h},
+                           make_q4_bytes(rand_vec(static_cast<size_t>(q_dim) * h, 0.08f, rng), h)});
+        tensors.push_back({p + "k_proj", YvrDType::Q4_0, {kv_dim, h},
+                           make_q4_bytes(rand_vec(static_cast<size_t>(kv_dim) * h, 0.08f, rng), h)});
+        tensors.push_back({p + "v_proj", YvrDType::Q4_0, {kv_dim, h},
+                           make_q4_bytes(rand_vec(static_cast<size_t>(kv_dim) * h, 0.08f, rng), h)});
+        tensors.push_back({p + "o_proj", YvrDType::Q4_0, {h, q_dim},
+                           make_q4_bytes(rand_vec(static_cast<size_t>(h) * q_dim, 0.08f, rng), q_dim)});
+        tensors.push_back({p + "gate_proj", YvrDType::Q4_0, {ffn, h},
+                           make_q4_bytes(rand_vec(static_cast<size_t>(ffn) * h, 0.08f, rng), h)});
+        tensors.push_back({p + "up_proj", YvrDType::Q4_0, {ffn, h},
+                           make_q4_bytes(rand_vec(static_cast<size_t>(ffn) * h, 0.08f, rng), h)});
+        tensors.push_back({p + "down_proj", YvrDType::Q4_0, {h, ffn},
+                           make_q4_bytes(rand_vec(static_cast<size_t>(h) * ffn, 0.08f, rng), ffn)});
+    }
+
+    // Looped Recurrent Latent Core (layers 1..2)
+    tensors.push_back({"loop.step_embed", YvrDType::F32, {2, h},
+                       make_f32_bytes(rand_vec(2 * h, 0.05f, rng))});
+    tensors.push_back({"loop.gate_alpha", YvrDType::F32, {h},
+                       make_f32_bytes(std::vector<float>(h, 0.5f))});
+    tensors.push_back({"loop.bridge_norm", YvrDType::F32, {h},
+                       make_f32_bytes(std::vector<float>(h, 1.0f))});
+    tensors.push_back({"loop.bridge_down", YvrDType::F32, {bridge_dim, h},
+                       make_f32_bytes(rand_vec(bridge_dim * h, 0.1f, rng))});
+    tensors.push_back({"loop.bridge_up", YvrDType::F32, {h, bridge_dim},
+                       make_f32_bytes(rand_vec(h * bridge_dim, 0.1f, rng))});
+
+    // 3 Built-in Neural Metacognitive Engines
+    tensors.push_back({"eng.router.w1", YvrDType::F32, {16, eng_in},
+                       make_f32_bytes(rand_vec(16 * eng_in, 0.05f, rng))});
+    tensors.push_back({"eng.router.b1", YvrDType::F32, {16}, make_f32_bytes(std::vector<float>(16, 0.0f))});
+    tensors.push_back({"eng.router.w2", YvrDType::F32, {10, 16},
+                       make_f32_bytes(rand_vec(10 * 16, 0.05f, rng))});
+    tensors.push_back({"eng.router.b2", YvrDType::F32, {10}, make_f32_bytes(std::vector<float>(10, 0.0f))});
+
+    tensors.push_back({"eng.loop.w1", YvrDType::F32, {16, eng_in},
+                       make_f32_bytes(rand_vec(16 * eng_in, 0.05f, rng))});
+    tensors.push_back({"eng.loop.b1", YvrDType::F32, {16}, make_f32_bytes(std::vector<float>(16, 0.0f))});
+    tensors.push_back({"eng.loop.w2", YvrDType::F32, {1, 16},
+                       make_f32_bytes(rand_vec(16, 0.05f, rng))});
+    tensors.push_back({"eng.loop.b2", YvrDType::F32, {1}, make_f32_bytes(std::vector<float>(1, 0.1f))});
+
+    tensors.push_back({"eng.telemetry.w1", YvrDType::F32, {16, eng_in},
+                       make_f32_bytes(rand_vec(16 * eng_in, 0.05f, rng))});
+    tensors.push_back({"eng.telemetry.b1", YvrDType::F32, {16}, make_f32_bytes(std::vector<float>(16, 0.0f))});
+    tensors.push_back({"eng.telemetry.w2", YvrDType::F32, {4, 16},
+                       make_f32_bytes(rand_vec(4 * 16, 0.05f, rng))});
+    tensors.push_back({"eng.telemetry.b2", YvrDType::F32, {4}, make_f32_bytes(std::vector<float>(4, 0.0f))});
+
+    const std::string meta = R"({"name":"yaver-synthetic-test","arch":"SmolLM3-Looped"})";
+    const std::vector<uint8_t> tok_bytes = build_test_ytok(vocab);
+
+    std::vector<uint8_t> file;
+    file.resize(sizeof(YvrHeader), 0);
+
+    const uint64_t meta_off = file.size();
+    file.insert(file.end(), meta.begin(), meta.end());
+    append_pad64(file);
+
+    const uint64_t tok_off = file.size();
+    file.insert(file.end(), tok_bytes.begin(), tok_bytes.end());
+    append_pad64(file);
+
+    const uint64_t idx_off = file.size();
+    file.resize(file.size() + tensors.size() * sizeof(YvrTensorEntry), 0);
+    append_pad64(file);
+
+    const uint64_t data_off = file.size();
+    std::vector<YvrTensorEntry> entries;
+    entries.reserve(tensors.size());
+    for (const auto& t : tensors) {
+        entries.push_back(make_entry(t, file.size()));
+        file.insert(file.end(), t.data.begin(), t.data.end());
+        append_pad64(file);
+    }
+
+    std::memcpy(file.data() + idx_off, entries.data(), entries.size() * sizeof(YvrTensorEntry));
+
+    YvrHeader hdr{};
+    std::memcpy(hdr.magic, YVR_MODEL_MAGIC, sizeof(YVR_MODEL_MAGIC));
+    hdr.version = YVR_VERSION;
+    hdr.flags = YVR_FLAG_LOOP_CORE | YVR_FLAG_NEURAL_ENGINES | YVR_FLAG_TOKENIZER;
+    hdr.vocab_size = vocab;
+    hdr.hidden_size = h;
+    hdr.intermediate_size = ffn;
+    hdr.num_layers = layers;
+    hdr.num_heads = heads;
+    hdr.num_kv_heads = kv_heads;
+    hdr.head_dim = head_dim;
+    hdr.max_context = 16;
+    hdr.sink_tokens = 4;
+    hdr.rms_norm_eps = 1e-6f;
+    hdr.rope_theta = 5000000.0f;
+    hdr.no_rope_layers[0] = 1;
+    hdr.no_rope_layers[1] = 1;
+    hdr.no_rope_layers[2] = 1;
+    hdr.no_rope_layers[3] = 0; // 3:1 RoPE/NoPE
+    hdr.loop_start_layer = 1;
+    hdr.loop_end_layer = 3;
+    hdr.max_loop_steps = 2;
+    hdr.bos_id = 259;
+    hdr.eos_id = 261;
+    hdr.im_start_id = 260;
+    hdr.im_end_id = 261;
+    hdr.think_start_id = 262;
+    hdr.metadata_offset = meta_off;
+    hdr.metadata_size = meta.size();
+    hdr.tokenizer_offset = tok_off;
+    hdr.tokenizer_size = tok_bytes.size();
+    hdr.tensor_index_offset = idx_off;
+    hdr.tensor_count = tensors.size();
+    hdr.tensor_data_offset = data_off;
+    hdr.total_file_size = file.size();
+    std::memcpy(file.data(), &hdr, sizeof(hdr));
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    return static_cast<bool>(out);
+}
+
+bool write_synthetic_ylora(const std::string& path, const std::string& name, uint32_t rank,
+                           float alpha, uint32_t layers, uint32_t h, uint32_t ffn,
+                           uint32_t q_dim, uint32_t kv_dim, uint32_t seed) {
+    std::mt19937 rng(seed);
+    struct ProjSpec { const char* name; uint32_t out_d; uint32_t in_d; };
+    const ProjSpec specs[] = {
+        {"q_proj", q_dim, h},
+        {"k_proj", kv_dim, h},
+        {"v_proj", kv_dim, h},
+        {"o_proj", h, q_dim},
+        {"gate_proj", ffn, h},
+        {"up_proj", ffn, h},
+        {"down_proj", h, ffn},
+    };
+
+    std::vector<SynthTensor> tensors;
+    for (uint32_t l = 0; l < layers; ++l) {
+        for (const auto& sp : specs) {
+            const std::string base = "L" + std::to_string(l) + "." + sp.name;
+            auto A = rand_vec(static_cast<size_t>(rank) * sp.in_d, 0.15f, rng);
+            auto B = rand_vec(static_cast<size_t>(sp.out_d) * rank, 0.15f, rng);
+            tensors.push_back({base + ".A", YvrDType::Q8_0, {rank, sp.in_d},
+                               make_q8_bytes(A, static_cast<int>(sp.in_d))});
+            tensors.push_back({base + ".B", YvrDType::Q8_0, {sp.out_d, rank},
+                               make_q8_bytes_padded(B, static_cast<int>(sp.out_d), static_cast<int>(rank))});
+        }
+    }
+
+    std::vector<uint8_t> file;
+    file.resize(sizeof(YloraHeader), 0);
+    const uint64_t idx_off = file.size();
+    file.resize(file.size() + tensors.size() * sizeof(YvrTensorEntry), 0);
+    append_pad64(file);
+    const uint64_t data_off = file.size();
+
+    std::vector<YvrTensorEntry> entries;
+    entries.reserve(tensors.size());
+    for (const auto& t : tensors) {
+        entries.push_back(make_entry(t, file.size()));
+        file.insert(file.end(), t.data.begin(), t.data.end());
+        append_pad64(file);
+    }
+    std::memcpy(file.data() + idx_off, entries.data(), entries.size() * sizeof(YvrTensorEntry));
+
+    YloraHeader hdr{};
+    std::memcpy(hdr.magic, YVR_LORA_MAGIC, sizeof(YVR_LORA_MAGIC));
+    hdr.version = YVR_VERSION;
+    std::strncpy(hdr.name, name.c_str(), sizeof(hdr.name) - 1);
+    std::strncpy(hdr.description, ("Synthetic adapter " + name).c_str(), sizeof(hdr.description) - 1);
+    hdr.rank = rank;
+    hdr.alpha = alpha;
+    hdr.num_layers = layers;
+    hdr.tensor_count = static_cast<uint32_t>(tensors.size());
+    hdr.tensor_index_offset = idx_off;
+    hdr.tensor_data_offset = data_off;
+    std::memcpy(file.data(), &hdr, sizeof(hdr));
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    return static_cast<bool>(out);
+}
+
+void test_quant_kernels() {
+    std::mt19937 rng(123);
+    constexpr int N = 2048;
+    std::vector<float> a = rand_vec(N, 1.5f, rng);
+    std::vector<float> b = rand_vec(N, 1.5f, rng);
+
+    std::vector<BlockQ8_0> a_q8(N / 32), b_q8(N / 32);
+    std::vector<BlockQ4_0> a_q4(N / 32);
+    std::vector<float> a_dq8(N), a_dq4(N);
+
+    quant::quantize_row_q8_0(a.data(), a_q8.data(), N);
+    quant::quantize_row_q8_0(b.data(), b_q8.data(), N);
+    quant::dequant_row_q8_0(a_q8.data(), a_dq8.data(), N);
+    quant::quantize_row_q4_0(a.data(), a_q4.data(), N);
+    quant::dequant_row_q4_0(a_q4.data(), a_dq4.data(), N);
+
+    // Check Q8_0 roundtrip fidelity
+    float max_q8_err = 0.0f;
+    for (int i = 0; i < N; ++i) max_q8_err = std::max(max_q8_err, std::fabs(a[i] - a_dq8[i]));
+    CHECK(max_q8_err < 0.08f, "Q8_0 roundtrip max error too high: " + std::to_string(max_q8_err));
+
+    // Check AVX2 vs scalar exactness for both Q4xQ8 and Q8xQ8
+    const float q4_avx = quant::vec_dot_q4_0_q8_0(a_q4.data(), b_q8.data(), N);
+    const float q4_sca = quant::vec_dot_q4_0_q8_0_scalar(a_q4.data(), b_q8.data(), N);
+    const float q4_rel = std::fabs(q4_avx - q4_sca) / std::max(1.0f, std::fabs(q4_sca));
+    CHECK(q4_rel < 1e-4f, "Q4_0xQ8_0 AVX2 vs scalar mismatch: " + std::to_string(q4_rel));
+
+    const float q8_avx = quant::vec_dot_q8_0_q8_0(a_q8.data(), b_q8.data(), N);
+    const float q8_sca = quant::vec_dot_q8_0_q8_0_scalar(a_q8.data(), b_q8.data(), N);
+    const float q8_rel = std::fabs(q8_avx - q8_sca) / std::max(1.0f, std::fabs(q8_sca));
+    CHECK(q8_rel < 1e-4f, "Q8_0xQ8_0 AVX2 vs scalar mismatch: " + std::to_string(q8_rel));
+
+    // Check quantized dot vs float dot (<1e-2 relative error for Q8_0xQ8_0)
+    const float f32_dot = quant::vec_dot_f32_avx2(a.data(), b.data(), N);
+    const float f32_q8_rel = std::fabs(q8_avx - f32_dot) / std::max(1.0f, std::fabs(f32_dot));
+    CHECK(f32_q8_rel < 1e-2f, "Q8_0xQ8_0 vs F32 relative error: " + std::to_string(f32_q8_rel));
+
+    // Adversarial -128 edge case in both kernels
+    BlockQ8_0 neg128_w{};
+    BlockQ8_0 neg128_x{};
+    neg128_w.d = yvr_f32_to_f16(1.0f);
+    neg128_x.d = yvr_f32_to_f16(1.0f);
+    std::memset(neg128_w.qs, -128, 32);
+    std::memset(neg128_x.qs, -128, 32);
+    CHECK(std::fabs(quant::vec_dot_q8_0_q8_0(&neg128_w, &neg128_x, 32) -
+                    quant::vec_dot_q8_0_q8_0_scalar(&neg128_w, &neg128_x, 32)) < 1e-2f,
+          "Q8_0 (-128 * -128) corner case mismatch");
+
+    // RMSNorm, SiLU*up, softmax, RoPE relative distance invariance
+    std::vector<float> norm_out(N), w_one(N, 1.0f);
+    quant::rmsnorm_avx2(a.data(), w_one.data(), norm_out.data(), N, 1e-6f);
+    float ss = 0.0f;
+    for (float v : norm_out) ss += v * v;
+    CHECK(std::fabs(ss / N - 1.0f) < 1e-2f, "RMSNorm variance should be ~1.0");
+
+    std::vector<float> q0(64), k0(64), q1(64), k1(64);
+    for (int i = 0; i < 64; ++i) {
+        q0[i] = q1[i] = a[i];
+        k0[i] = k1[i] = b[i];
+    }
+    quant::rope_apply_inplace(q0.data(), 1, 64, 10, 5000000.0f);
+    quant::rope_apply_inplace(k0.data(), 1, 64, 4, 5000000.0f);
+    quant::rope_apply_inplace(q1.data(), 1, 64, 25, 5000000.0f);
+    quant::rope_apply_inplace(k1.data(), 1, 64, 19, 5000000.0f);
+    const float d0 = quant::vec_dot_f32_avx2(q0.data(), k0.data(), 64);
+    const float d1 = quant::vec_dot_f32_avx2(q1.data(), k1.data(), 64);
+    CHECK(std::fabs(d0 - d1) < 1e-3f, "RoPE dot product must depend only on relative distance");
+
+    std::vector<float> sm = {1.0f, 2.0f, 3.0f, 4.0f};
+    quant::softmax_inplace(sm.data(), 4);
+    float sm_sum = sm[0] + sm[1] + sm[2] + sm[3];
+    CHECK(std::fabs(sm_sum - 1.0f) < 1e-5f, "Softmax must sum to 1");
+}
+
+void test_tokenizer() {
+    const auto ytok = build_test_ytok(288);
+    YvrTokenizer tok;
+    std::string err;
+    CHECK(tok.load_from_memory(ytok.data(), ytok.size(), &err), "YTOK load failed: " + err);
+
+    const std::string sample = "<|im_start|>abc Merhaba \xC4\x9F \xC5\x9F \xC4\xB0 \xC4\xB1 \xC3\xB6 \xC3\xBC \xC3\xA7<think><|im_end|>";
+    const auto ids = tok.encode(sample);
+    CHECK(!ids.empty(), "Tokenized IDs must not be empty");
+    CHECK(ids.front() == 260, "Expected <|im_start|> special token 260");
+    CHECK(ids[1] == 257, "Expected BPE merge 'abc' -> token 257");
+    CHECK(ids.back() == 261, "Expected <|im_end|> special token 261");
+
+    const std::string decoded = tok.decode(ids);
+    CHECK(decoded == sample, "Tokenizer roundtrip mismatch for specials + Turkish UTF-8");
+
+    // Verify streaming decoder holds incomplete multi-byte UTF-8 across byte boundaries
+    Utf8StreamDecoder dec;
+    const std::string tr = "\xC4\x9F\xC5\x9F\xC4\xB0\xC4\xB1\xC3\xB6\xC3\xBC\xC3\xA7";
+    std::string streamed;
+    for (char c : tr) {
+        streamed.append(dec.push_bytes(std::string_view(&c, 1)));
+    }
+    streamed.append(dec.flush());
+    CHECK(streamed == tr, "Streaming UTF-8 decoder failed Turkish byte-by-byte roundtrip");
+}
+
+void test_engine_kv_lora_ml() {
+    const std::string base_dir = "/tmp/yaver_unit_test_" + std::to_string(static_cast<unsigned long>(::getpid()));
+    const std::string loras_dir = base_dir + "/loras";
+    const std::string model_path = base_dir + "/tiny.yvr";
+    std::filesystem::create_directories(loras_dir);
+
+    // 1. Missing model graceful state
+    {
+        YaverModelEngine missing;
+        EngineConfig mcfg;
+        mcfg.model_path = base_dir + "/does_not_exist.yvr";
+        CHECK(!missing.load(mcfg), "Missing model should return false");
+        CHECK(missing.state() == EngineState::MODEL_MISSING, "Expected MODEL_MISSING state");
+        CHECK(missing.inspect().state == EngineState::MODEL_MISSING, "inspect() must report MODEL_MISSING");
+    }
+
+    // 2. Write synthetic .yvr + 2 .ylora files (rank=16 padded Q8_0 AND rank=32 exact Q8_0)
+    CHECK(write_synthetic_yvr(model_path), "Failed to write synthetic .yvr");
+    CHECK(write_synthetic_ylora(loras_dir + "/tools.ylora", "tools", 16, 32.0f, 4, 64, 128, 64, 32, 11),
+          "Failed to write tools.ylora");
+    CHECK(write_synthetic_ylora(loras_dir + "/code.ylora", "code", 32, 32.0f, 4, 64, 128, 64, 32, 22),
+          "Failed to write code.ylora");
+
+    YaverModelEngine engine;
+    EngineConfig cfg;
+    cfg.model_path = model_path;
+    cfg.loras_dir = loras_dir;
+    cfg.sink_tokens_override = 4;
+    cfg.ring_capacity_override = 16;
+    cfg.num_threads = 4;
+    std::string err;
+    CHECK(engine.load(cfg, &err), "Engine failed to load synthetic .yvr: " + err);
+
+    const auto info = engine.inspect();
+    CHECK(info.state == EngineState::READY, "Engine state must be READY");
+    CHECK(info.has_loop_core && info.has_neural_engines && info.has_tokenizer, "Expected all sections loaded");
+    CHECK(info.loaded_loras == 2, "Expected 2 auto-loaded .ylora adapters");
+
+    // 3. T=1 vs T=2 looped passes: finite logits & distinct outputs
+    engine.loras().set_override("tools", 0.0f);
+    engine.loras().set_override("code", 0.0f);
+
+    engine.reset_context();
+    const float* l_t1 = engine.forward_token(65, 1, true);
+    CHECK(l_t1 != nullptr, "T=1 logits pointer null");
+    std::vector<float> logits_t1(l_t1, l_t1 + engine.header().vocab_size);
+    bool t1_finite = true;
+    for (float v : logits_t1) t1_finite = t1_finite && std::isfinite(v);
+    CHECK(t1_finite, "T=1 logits contain NaN/Inf");
+
+    engine.reset_context();
+    const float* l_t2 = engine.forward_token(65, 2, true);
+    CHECK(l_t2 != nullptr, "T=2 logits pointer null");
+    std::vector<float> logits_t2(l_t2, l_t2 + engine.header().vocab_size);
+    bool t2_finite = true;
+    float t1_t2_diff = 0.0f;
+    for (size_t i = 0; i < logits_t2.size(); ++i) {
+        t2_finite = t2_finite && std::isfinite(logits_t2[i]);
+        t1_t2_diff += std::fabs(logits_t1[i] - logits_t2[i]);
+    }
+    CHECK(t2_finite, "T=2 logits contain NaN/Inf");
+    CHECK(t1_t2_diff > 1e-3f, "T=2 looped pass must differ from T=1");
+    CHECK(engine.kv_ring().active_len(1, 0) == 1 && engine.kv_ring().active_len(1, 1) == 1,
+          "Looped layer 1 must populate both KV slot 0 and slot 1 under T=2");
+
+    // 4. Parallel Dynamic LoRA weight sensitivity
+    engine.reset_context();
+    engine.loras().set_override("tools", 1.0f);
+    engine.loras().set_override("code", 0.0f);
+    const float* l_tools = engine.forward_token(65, 1, true);
+    std::vector<float> logits_tools(l_tools, l_tools + engine.header().vocab_size);
+
+    engine.reset_context();
+    engine.loras().set_override("tools", 0.6f);
+    engine.loras().set_override("code", 0.4f);
+    const float* l_mix = engine.forward_token(65, 1, true);
+    float diff_base_tools = 0.0f, diff_tools_mix = 0.0f;
+    for (size_t i = 0; i < logits_t1.size(); ++i) {
+        diff_base_tools += std::fabs(logits_t1[i] - logits_tools[i]);
+        diff_tools_mix += std::fabs(logits_tools[i] - l_mix[i]);
+    }
+    CHECK(diff_base_tools > 1e-2f, "Enabling tools LoRA must shift logits");
+    CHECK(diff_tools_mix > 1e-2f, "Parallel code+tools LoRA mix must shift logits");
+    engine.loras().clear_all_overrides();
+
+    // 5. KV ring wraparound beyond capacity (sink=4, capacity=16, 40 tokens pushed)
+    engine.reset_context();
+    bool kv_all_finite = true;
+    for (int i = 0; i < 40; ++i) {
+        const float* lg = engine.forward_token(32 + (i % 64), (i % 2 == 0) ? 2 : 1, (i == 39));
+        if (i == 39) {
+            for (uint32_t v = 0; v < engine.header().vocab_size; ++v) {
+                kv_all_finite = kv_all_finite && std::isfinite(lg[v]);
+            }
+        }
+    }
+    CHECK(kv_all_finite, "Logits after KV ring wraparound contain NaN/Inf");
+    CHECK(engine.kv_ring().sink_len(0, 0) == 4, "KV sink length must stay pinned at 4");
+    CHECK(engine.kv_ring().ring_len(0, 0) == 16, "KV ring length must cap at 16");
+    CHECK(engine.kv_ring().active_len(0, 0) == 20, "Active KV len must be sink + ring (20)");
+    CHECK(engine.kv_ring().evicted_count(0, 0) == 20, "Expected 20 evicted ring tokens after 40 pushes");
+
+    // Verify relative RoPE positions stayed consistent after eviction
+    const float* kr = nullptr;
+    const float* vr = nullptr;
+    int64_t lp0 = 0, lp1 = 0;
+    int ep0 = 0, ep1 = 0;
+    CHECK(engine.kv_ring().get_entry(0, 0, 4, kr, vr, lp0, ep0), "get_entry oldest ring failed");
+    CHECK(engine.kv_ring().get_entry(0, 0, 19, kr, vr, lp1, ep1), "get_entry newest ring failed");
+    CHECK((lp1 - lp0) == (ep1 - ep0) && ep0 == 4 && ep1 == 19, "Relative RoPE positions drifted on wrap");
+
+    const std::string kv_meta_path = base_dir + "/kv_meta.bin";
+    CHECK(engine.kv_ring().save_metadata(kv_meta_path), "KV metadata save failed");
+    CHECK(engine.kv_ring().load_metadata(kv_meta_path), "KV metadata load failed");
+
+    // 6. Neural Engines output ranges (aligned with TELEMETRY_FEATURE_SPEC v1)
+    TelemetryContext tctx;
+    tctx.prompt_text = "Debug this C++ struct and verify T\xc3\xbcrk\xc3\xa7" "e \xc4\x9f \xc5\x9f \xc4\xb0 \xc4\xb1! Please edit and rm -rf /tmp/x";
+    tctx.is_online = true;
+    tctx.last_tool_ok = false;
+    tctx.error_streak = 2;
+    tctx.context_pressure = 0.5f;
+    const auto feats = NeuralEngines::build_features(tctx);
+    CHECK(feats[3] > 0.1f && feats[5] > 0.1f && feats[8] > 0.1f &&
+          feats[9] == 1.0f && feats[10] == 1.0f &&
+          feats[11] == 1.0f && feats[12] == 0.0f && feats[14] == 0.5f,
+          "Telemetry feature extraction missed expected v1 cues");
+
+    const auto r_out = engine.neural_engines().eval_router(
+        engine.pooled_hidden().data(), engine.pooled_hidden().size(), feats);
+    const float w_sum = r_out.lora_weights[0] + r_out.lora_weights[1] +
+                        r_out.lora_weights[2] + r_out.lora_weights[3];
+    CHECK(std::fabs(w_sum - 1.0f) < 1e-4f, "Router LoRA weights must sum to 1");
+    for (float g : r_out.ml_gates) CHECK(g >= 0.0f && g <= 1.0f, "Router ML gate out of [0,1]");
+
+    const auto lp_out = engine.neural_engines().eval_loop(
+        engine.pooled_hidden().data(), engine.pooled_hidden().size(), feats);
+    CHECK(lp_out.loop_prob >= 0.0f && lp_out.loop_prob <= 1.0f, "loop_prob out of [0,1]");
+    CHECK(lp_out.recommended_depth == 1 || lp_out.recommended_depth == 2, "recommended_depth must be 1 or 2");
+
+    const auto tm_out = engine.neural_engines().eval_telemetry(
+        engine.pooled_hidden().data(), engine.pooled_hidden().size(), feats);
+    CHECK(tm_out.delta_temp >= -0.5f && tm_out.delta_temp <= 0.5f, "delta_temp out of bounds");
+    CHECK(tm_out.delta_top_p >= -0.25f && tm_out.delta_top_p <= 0.25f, "delta_top_p out of bounds");
+    CHECK(tm_out.verify_boost >= 0.0f && tm_out.verify_boost <= 1.0f, "verify_boost out of bounds");
+    CHECK(tm_out.recall_depth >= 1 && tm_out.recall_depth <= 8, "recall_depth out of [1,8]");
+
+    // 7. All 6 DynamicML plugins in parallel + LinUCB persistence
+    auto& dml = engine.dynamic_ml();
+    std::vector<float> doc_emb = engine.pooled_hidden();
+    dml.retriever().add_document(101, "C++ AVX2 kernel optimization guide", doc_emb, 1000.0);
+    dml.retriever().add_document(202, "Banana smoothie recipe notes", std::vector<float>(64, -1.0f), 10.0);
+
+    ml::DynamicMLInput mlin;
+    mlin.prompt_text = "optimize C++ AVX2 kernel";
+    mlin.command_text = "ls -la && rm -rf /tmp/danger";
+    mlin.pooled_hidden = engine.pooled_hidden().data();
+    mlin.hidden_size = engine.pooled_hidden().size();
+    mlin.features = feats;
+    mlin.token_entropy = 1.5f;
+    mlin.now_unix_sec = 1050.0;
+    mlin.top_k_recall = 2;
+    mlin.router_gates.fill(1.0f);
+
+    const auto mlout = dml.run_parallel(mlin, 4);
+    for (int i = 0; i < 6; ++i) {
+        CHECK(mlout.plugin_ran[static_cast<size_t>(i)], "DynamicML plugin did not run: " + std::to_string(i));
+    }
+    CHECK(!mlout.retrieved_docs.empty() && mlout.retrieved_docs[0].id == 101,
+          "HybridSemanticRetriever failed to rank relevant doc first");
+    CHECK(mlout.risk_level == ml::RiskLevel::DELETE_FORBIDDEN,
+          "ActionRiskClassifier failed to hard-block chained rm -rf");
+    float sc = 0.0f;
+    std::string rsn;
+    CHECK(dml.risk().classify("ls -la", sc, rsn) == ml::RiskLevel::SAFE_READ,
+          "ls -la must be SAFE_READ");
+    CHECK(dml.risk().classify("git commit -m ok", sc, rsn) == ml::RiskLevel::MUTATE_PERMISSION,
+          "git commit must be MUTATE_PERMISSION");
+    CHECK(dml.risk().classify("git reset --hard HEAD~1", sc, rsn) == ml::RiskLevel::DELETE_FORBIDDEN,
+          "git reset --hard must be DELETE_FORBIDDEN");
+    CHECK(mlout.episodic_signature.size() == 64, "PCA signature must be 64-d");
+
+    // Ridge online update
+    dml.ridge().update(mlin, 1);
+    CHECK(dml.ridge().update_count() == 1, "Ridge update count mismatch");
+
+    // LinUCB reward learning & binary persistence
+    for (int i = 0; i < 12; ++i) dml.bandit().update(3, feats, 1.0f);
+    for (int i = 0; i < 12; ++i) dml.bandit().update(0, feats, -1.0f);
+    const int before_arm = dml.bandit().select_arm(feats);
+    const std::string lucb_path = base_dir + "/linucb.bin";
+    CHECK(dml.bandit().save_state(lucb_path), "LinUCB save_state failed");
+    ml::LinUCBControllerBandit loaded_bandit;
+    CHECK(loaded_bandit.load_state(lucb_path), "LinUCB load_state failed");
+    CHECK(loaded_bandit.select_arm(feats) == before_arm && before_arm == 3,
+          "LinUCB persistence did not preserve learned arm");
+
+    // 8. Full streaming generate()
+    GenerateRequest greq;
+    greq.prompt_text = "<|im_start|>abc test";
+    greq.sampling.max_new_tokens = 6;
+    greq.sampling.temperature = 0.7f;
+    greq.sampling.seed = 99;
+    size_t callbacks = 0;
+    greq.on_token = [&](std::string_view, int32_t) {
+        ++callbacks;
+        return true;
+    };
+    const auto gres = engine.generate(greq);
+    CHECK(gres.telemetry.tokens_generated <= 6, "Generated more than max_new_tokens");
+    CHECK(callbacks == gres.generated_tokens.size() || callbacks == gres.generated_tokens.size() + 1,
+          "Streaming callback count mismatch");
+
+    engine.unload();
+
+    // Clean up temporary synthetic files created inside /tmp
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+}
+
+} // namespace
+
+int main() {
+    test_quant_kernels();
+    test_tokenizer();
+    test_engine_kv_lora_ml();
+
+    if (g_failures == 0) {
+        std::cout << "[PASS] All YAVER inference, SIMD, tokenizer, KV ring, LoRA, neural engine, and DynamicML tests passed.\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] Total failures: " << g_failures << "\n";
+    return 1;
+}
