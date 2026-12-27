@@ -847,7 +847,11 @@ def main() -> None:
         if not (ds_dir / "tools_train.jsonl").exists():
             print(f"[Data] Generating datasets at {ds_dir}...")
             build_dataset.build_datasets(ds_dir, seed=args.seed, mix_hf=args.mix_hf)
-        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        if device.type == "cuda":
+            major, _ = torch.cuda.get_device_capability(0)
+            dtype = torch.bfloat16 if major >= 8 else torch.float16
+        else:
+            dtype = torch.float32
         print(f"[Model] Loading {args.base_model} on {device} ({dtype})...")
         tokenizer = AutoTokenizer.from_pretrained(args.base_model)
         if tokenizer.pad_token_id is None:
