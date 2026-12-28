@@ -48,7 +48,7 @@ std::string read_bytes(const fs::path& p) {
 }
 
 std::string make_temp_dir(const char* tag) {
-    std::string tmpl = std::string("/tmp/yaver_") + tag + "_XXXXXX";
+    std::string tmpl = (fs::temp_directory_path() / (std::string("yaver_") + tag + "_XXXXXX")).string();
     char* res = ::mkdtemp(tmpl.data());
     if (!res) {
         std::cerr << "mkdtemp failed\n";
@@ -190,6 +190,36 @@ void test_memory_corrections(const fs::path& dir) {
     restored.record_turn_and_persist("user", "Call me Third.");
     check(restored.personal_answer("What should you call me?").find("Third") != std::string::npos,
           "A new preference can follow an explicit retraction");
+    for (const auto* text : {"Call me a taxi.", "Call me back later.", "Please call me when ready.",
+                              "Call me at 3.", "Call me Jane and open my notes.", "Call me in five minutes.",
+                              "Call me tonight."}) {
+        restored.record_turn_and_persist("user", text);
+    }
+    check(restored.personal_answer("What should you call me?").find("Third") != std::string::npos,
+          "Requests for a phone call or a taxi must not replace a name");
+    restored.record_turn_and_persist("user", "Merhaba! Benim adım Güneş.");
+    restored.record_turn_and_persist("user", "Bana Deniz diye hitap et.");
+    restored.record_turn_and_persist("user", "Düzeltme: Bana İpek diye hitap et.");
+    restored.record_turn_and_persist("user", "Bana Deniz diye hitap etme.");
+    restored.record_turn_and_persist("user", "Aktif projem YAVER.");
+    restored.record_turn_and_persist("user", "Adım ne");
+    restored.record_turn_and_persist("user", "Aktif projem ne");
+    for (const auto* text : {"Adım adım açıkla.", "Adım Deniz mi", "Adım ne hatırlıyor musun",
+                              "Bana Deniz değil İpek diye hitap et."}) {
+        restored.record_turn_and_persist("user", text);
+    }
+    check(restored.personal_answer("Adım ne?") == "Adının Güneş olduğunu söylemiştin." &&
+          restored.personal_answer("Bana nasıl hitap ediyorsun?") == "Sana İpek diye hitap etmemi istemiştin." &&
+          restored.personal_answer("What should you call me?") == "You asked me to call you İpek.",
+          "Turkish and English share corrected identity, with separate real and preferred names");
+    check(restored.personal_answer("Hangi proje üzerinde çalışıyorum?").find("YAVER") != std::string::npos,
+          "Recall the current project in Turkish");
+    restored.record_turn_and_persist("user", "Bana artık İpek diye hitap etme.");
+    restored.record_turn_and_persist("user", "Adım Güneş değil.");
+    check(restored.personal_answer("Benim adım ne?").empty(), "Turkish retractions retire matching names");
+    restored.record_turn_and_persist("user", "Call me An.");
+    check(restored.personal_answer("What should you call me?") == "You asked me to call you An.",
+          "A standalone short name can resemble an article");
 }
 
 void test_prompt_recall(const fs::path& dir) {

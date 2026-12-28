@@ -713,6 +713,27 @@ struct Declaration {
     double confidence;
 };
 
+// Avoid treating a request or a question as a durable identity change.
+bool plausible_identity(std::string_view value, bool english_call_me) {
+    if (value.empty() || value.size() > 80 || value.find_first_of(",<>") != std::string_view::npos) return false;
+    const auto low = ascii_lower(value);
+    const auto split = low.find(' ');
+    const auto first = low.substr(0, split);
+    if (english_call_me) {
+        if (split != std::string::npos && (first == "a" || first == "an")) return false;
+        for (const auto* cue : {"when", "once", "at", "on", "back", "later", "tomorrow",
+                                "after", "now", "in", "tonight", "if", "before", "next"}) {
+            if (first == cue) return false;
+        }
+    }
+    const auto words = " " + low + " ";
+    for (const auto* cue : {" and ", " but ", " not ", " ve ", " ama ", " değil ", " mı ",
+                            " mi ", " mu ", " mü "}) {
+        if (words.find(cue) != std::string::npos) return false;
+    }
+    return true;
+}
+
 std::vector<Declaration> declarations_in(std::string_view user_text) {
     struct Pattern {
         const char* prefix;
@@ -727,6 +748,9 @@ std::vector<Declaration> declarations_in(std::string_view user_text) {
         {"stop calling me ", "user_preferred_name", "identity", 0},
         {"my name is not ", "user_name", "identity", 0},
         {"i no longer prefer ", "user_preference", "preference", 0},
+        {"benim adım ", "user_name", "identity", 0.90},
+        {"adım ", "user_name", "identity", 0.90},
+        {"aktif projem ", "active_project", "project", 0.80},
         {"my name is ", "user_name", "identity", 0.90},
         {"call me ", "user_preferred_name", "identity", 0.85},
         {"i prefer ", "user_preference", "preference", 0.78},
@@ -755,20 +779,49 @@ std::vector<Declaration> declarations_in(std::string_view user_text) {
         const std::string sentence = trim_copy(line);
         std::string_view claim(sentence);
         std::string low = ascii_lower(claim);
-        if (low.empty() || low == "hello" || low == "hi") continue;
-        for (std::string_view prefix : {"actually, ", "correction: ", "please "}) {
+        if (low.empty() || low == "hello" || low == "hi" || low == "merhaba") continue;
+        for (std::string_view prefix : {"actually, ", "correction: ", "please ", "düzeltme: ", "lütfen "}) {
             if (!low.starts_with(prefix)) continue;
             claim.remove_prefix(prefix.size());
             low.erase(0, prefix.size());
         }
+        if (low.starts_with("bana ")) {
+            constexpr std::string_view request = " diye hitap et";
+            constexpr std::string_view retract = " diye hitap etme";
+            const auto suffix = low.ends_with(retract) ? retract : request;
+            if (!low.ends_with(suffix) || claim.size() <= 5 + suffix.size()) break;
+            auto name = trim_copy(claim.substr(5, claim.size() - 5 - suffix.size()));
+            constexpr std::string_view anymore = "artık ";
+            if (ascii_lower(name).starts_with(anymore)) name.erase(0, anymore.size());
+            if (!plausible_identity(name, false)) break;
+            declarations.push_back({"user_preferred_name", name, "identity", suffix == retract ? 0.0 : 0.85});
+            continue;
+        }
         bool recognized = false;
         for (const auto& p : kPatterns) {
             if (!low.starts_with(p.prefix)) continue;
-            const auto value = sanitize_single_line(claim.substr(std::strlen(p.prefix)), 200);
+            auto value = sanitize_single_line(claim.substr(std::strlen(p.prefix)), 200);
             const auto normalized = ascii_lower(value);
+            double confidence = p.confidence;
+            const bool turkish = low.starts_with("adım ") || low.starts_with("benim adım ") ||
+                                 low.starts_with("aktif projem ");
+            if (turkish) {
+                const auto first = normalized.substr(0, normalized.find(' '));
+                if (first == "ne" || first == "nedir" || first == "neydi" || first == "adım" ||
+                    first == "değil" || first == "nasıl" || first == "hangi") break;
+                constexpr std::string_view negative = " değil";
+                const auto neg = normalized.find(negative);
+                if (neg != std::string::npos) {
+                    if (neg + negative.size() != normalized.size()) break;
+                    value = trim_copy(std::string_view(value).substr(0, neg));
+                    confidence = 0;
+                }
+            }
+            if (std::string_view(p.category) == "identity" &&
+                !plausible_identity(value, std::string_view(p.key) == "user_preferred_name")) break;
             if (value.size() < 2 || normalized.starts_with("not ") || normalized == "not" ||
                 normalized.starts_with("never ") || normalized.starts_with("if ")) break;
-            declarations.push_back({p.key, value, p.category, p.confidence});
+            declarations.push_back({p.key, value, p.category, confidence});
             recognized = true;
             break;
         }
@@ -815,10 +868,13 @@ std::string JarvisMemory::personal_answer_locked(std::string_view query) const {
     if (query.size() > 100) return {};
     auto q = ascii_lower(trim_copy(query));
     while (!q.empty() && (q.back() == '?' || q.back() == '.' || q.back() == '!')) q.pop_back();
-    const bool preferred = q == "what should you call me" || q == "what do you call me" ||
+    const bool tr_name = q == "adım ne" || q == "benim adım ne" || q == "adımı hatırlıyor musun";
+    const bool tr_preferred = q == "bana nasıl hitap ediyorsun" || q == "bana ne diyecektin";
+    const bool tr_project = q == "aktif projem ne" || q == "hangi proje üzerinde çalışıyorum";
+    const bool preferred = tr_preferred || q == "what should you call me" || q == "what do you call me" ||
                            q == "what did i ask you to call me";
-    const bool name = q == "what is my name" || q == "what's my name" || q == "do you remember my name";
-    const bool project = q == "what am i working on" || q == "what is my current project";
+    const bool name = tr_name || q == "what is my name" || q == "what's my name" || q == "do you remember my name";
+    const bool project = tr_project || q == "what am i working on" || q == "what is my current project";
     if (!preferred && !name && !project) return {};
     const char* key = project ? "active_project" : preferred ? "user_preferred_name" : "user_name";
     sqlite3_stmt* raw = nullptr;
@@ -834,6 +890,11 @@ std::string JarvisMemory::personal_answer_locked(std::string_view query) const {
     const std::string_view stored_key(reinterpret_cast<const char*>(k));
     const auto value = sanitize_single_line(reinterpret_cast<const char*>(v), 200);
     if (value.empty()) return {};
+    if (tr_project) return "Aktif projenin " + value + " olduğunu söylemiştin.";
+    if (tr_name || tr_preferred) {
+        if (stored_key == "user_preferred_name") return "Sana " + value + " diye hitap etmemi istemiştin.";
+        return "Adının " + value + " olduğunu söylemiştin.";
+    }
     if (project) return "You told me you were working on " + value + ".";
     if (stored_key == "user_preferred_name") return "You asked me to call you " + value + ".";
     return "You told me your name is " + value + ".";

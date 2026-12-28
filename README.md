@@ -190,7 +190,7 @@ Two-layer SiLU MLPs stored in `F32` inside `.yvr`. Input vector dim is `2064 = 2
 
 With the offline library loaded, YAVER embeds new user turns locally and combines cosine similarity with SQLite FTS5 matches. Older text-only turns remain searchable. Each new request excludes its own freshly saved row. After restart, the prompt also includes recent conversation and relevant living notes.
 
-A direct statement such as `Call me Deniz.` sets a preference. `Actually, call me Güneş.` replaces it and `Don't call me Güneş.` retires the matching preference. The original conversation stays in history. Short, unambiguous questions such as `What should you call me?` and `What is my current project?` can use a saved fact directly, even without weights. A question with additional instructions takes the regular assistant path.
+A direct statement such as `Call me Deniz.` or `Bana Deniz diye hitap et.` sets a preference. `Actually, call me Güneş.` replaces it and `Don't call me Güneş.` retires the matching preference. The original conversation stays in history. Short, unambiguous questions such as `What should you call me?` and `What is my current project?` can use a saved fact directly, even without weights. A question with additional instructions takes the regular assistant path.
 
 ### 7 Living Markdown Knowledge Docs (`src/memory/jarvis_memory.hpp`)
 
