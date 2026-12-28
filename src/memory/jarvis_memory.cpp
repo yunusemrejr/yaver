@@ -278,6 +278,14 @@ bool JarvisMemory::init_schema() {
             emb BLOB
         );
 
+        CREATE TABLE IF NOT EXISTS learning_state (
+            id INTEGER PRIMARY KEY CHECK (id=1),
+            revision INTEGER NOT NULL,
+            bandit BLOB NOT NULL,
+            reranker TEXT NOT NULL,
+            supervisor TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS entity_state (
             k TEXT PRIMARY KEY,
             v TEXT
@@ -991,6 +999,63 @@ std::vector<TurnRecord> JarvisMemory::recent_turns_locked(size_t limit) const {
     }
     std::reverse(out.begin(), out.end());
     return out;
+}
+
+bool JarvisMemory::load_learning_state(LearningState& state) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    sqlite3_stmt* raw = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_,
+            "SELECT revision,bandit,reranker,supervisor FROM learning_state WHERE id=1;",
+            -1, &raw, nullptr) != SQLITE_OK) return false;
+    StmtGuard stmt(raw);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) { state = {}; return true; }
+    if (rc != SQLITE_ROW) return false;
+    state.revision = sqlite3_column_int64(stmt, 0);
+    auto read = [&](int column, std::string& dst) {
+        const auto* data = static_cast<const char*>(sqlite3_column_blob(stmt, column));
+        const int n = sqlite3_column_bytes(stmt, column);
+        if (!data || n <= 0 || n > 1024 * 1024) return false;
+        dst.assign(data, static_cast<size_t>(n));
+        return true;
+    };
+    return state.revision > 0 && read(1, state.bandit) && read(2, state.reranker) && read(3, state.supervisor);
+}
+
+bool JarvisMemory::save_learning_state(const LearningState& state, const TurnRecord* expected,
+                                       std::string_view metadata) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!db_ || state.bandit.empty() || state.reranker.empty() || state.supervisor.empty() ||
+        !exec_sql(db_, "BEGIN IMMEDIATE;", &last_error_)) return false;
+    auto write = [&]() {
+        if (expected) {
+            sqlite3_stmt* raw = nullptr;
+            if (sqlite3_prepare_v2(db_,
+                    "UPDATE turns SET metadata=?1 WHERE id=?2 AND role='assistant' AND metadata=?3 "
+                    "AND id=(SELECT max(id) FROM turns);", -1, &raw, nullptr) != SQLITE_OK) return false;
+            StmtGuard stmt(raw);
+            sqlite3_bind_text(stmt, 1, metadata.data(), static_cast<int>(metadata.size()), SQLITE_TRANSIENT);
+            sqlite3_bind_int64(stmt, 2, expected->id);
+            sqlite3_bind_text(stmt, 3, expected->metadata.data(), static_cast<int>(expected->metadata.size()), SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt) != SQLITE_DONE || sqlite3_changes(db_) != 1) return false;
+        }
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db_,
+                "INSERT INTO learning_state(id,revision,bandit,reranker,supervisor) "
+                "SELECT 1,?1+1,?2,?3,?4 WHERE COALESCE((SELECT revision FROM learning_state WHERE id=1),0)=?1 "
+                "ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,bandit=excluded.bandit,"
+                "reranker=excluded.reranker,supervisor=excluded.supervisor;", -1, &raw, nullptr) != SQLITE_OK) return false;
+        StmtGuard stmt(raw);
+        sqlite3_bind_int64(stmt, 1, state.revision);
+        sqlite3_bind_blob(stmt, 2, state.bandit.data(), static_cast<int>(state.bandit.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, state.reranker.data(), static_cast<int>(state.reranker.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, state.supervisor.data(), static_cast<int>(state.supervisor.size()), SQLITE_TRANSIENT);
+        return sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+    };
+    if (write() && exec_sql(db_, "COMMIT;", &last_error_)) return true;
+    last_error_ = sqlite3_errcode(db_) == SQLITE_OK ? "Learning state or latest reply changed" : sqlite3_errmsg(db_);
+    (void)exec_sql(db_, "ROLLBACK;");
+    return false;
 }
 
 std::vector<TurnRecord> JarvisMemory::get_recent_turns(size_t limit) const {

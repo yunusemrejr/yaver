@@ -66,6 +66,7 @@ struct EngineTelemetry {
     LoopOutput loop_out;
     TelemetryOutput telemetry_out;
     ml::DynamicMLOutput ml_out;
+    std::array<float, NeuralEngines::NUM_FEATURES> routing_features{};
     float effective_temperature = 0.0f;
     float effective_top_p = 0.0f;
     float avg_token_entropy = 0.0f;
@@ -105,6 +106,10 @@ struct GenerateRequest {
     int turn_count = 0;
     double now_unix_sec = 0.0;
     SamplingParams sampling;
+    // Hints from the local intent router and the persisted supervisor.
+    std::array<float, 4> lora_bias{};
+    float temperature_bias = 0.0f;
+    float loop_bias = 0.0f;
     // Return false from callback to abort streaming generation cleanly.
     std::function<bool(std::string_view utf8_chunk, int32_t token_id)> on_token;
     // Optional cooperative abort check polled before prefill, between prefill layers, and during decode.
@@ -155,6 +160,10 @@ public:
     const ml::DynamicMLManager& dynamic_ml() const noexcept { return dynamic_ml_; }
 
     void reset_context() noexcept;
+    bool needs_turn_delimiter() const noexcept {
+        return !recent_tokens_.empty() && recent_tokens_.back() != header_.im_end_id &&
+               recent_tokens_.back() != header_.eos_id;
+    }
 
     void set_cpu_mode(CpuMode mode) noexcept {
         cpu_mode_.store(mode, std::memory_order_release);

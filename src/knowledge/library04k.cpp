@@ -1096,11 +1096,13 @@ std::string Library04K::build_context_injection(std::string_view query,
     out.reserve(std::min<size_t>(max_chars, 4096u));
     out += "[Library04K offline references]\n";
 
+    size_t included = 0;
     for (size_t i = 0; i < hits.size(); ++i) {
         const auto& h = hits[i];
         std::string block = "- [" + std::string(source_kind_name(h.source)) + "] " + h.title;
         if (!h.id.empty()) block += " (" + h.id + ")";
         block.push_back('\n');
+        const size_t header_size = block.size();
         const std::string_view body = !h.snippet.empty() ? std::string_view(h.snippet)
                                                          : std::string_view(h.summary);
         if (!body.empty()) {
@@ -1109,16 +1111,22 @@ std::string Library04K::build_context_injection(std::string_view query,
             block.push_back('\n');
         }
         if (out.size() + block.size() > max_chars) {
-            if (i == 0 && max_chars > out.size() + 8) {
+            if (i == 0 && max_chars >= out.size() + header_size) {
                 const size_t avail = max_chars - out.size();
                 out += utf8_truncate(block, avail);
+                ++included;
             }
             break;
         }
         out += block;
+        ++included;
     }
 
-    if (out_hits) *out_hits = std::move(hits);
+    if (!included) return {};
+    if (out_hits) {
+        hits.resize(included);
+        *out_hits = std::move(hits);
+    }
     return out;
 }
 

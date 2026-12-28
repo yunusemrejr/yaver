@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -97,7 +98,7 @@ public:
             return;
         }
         struct Wrapper {
-            Fn* f;
+            std::remove_reference_t<Fn>* f;
             static void invoke(void* p, int b, int e) noexcept {
                 (*static_cast<Wrapper*>(p)->f)(b, e);
             }
@@ -133,7 +134,7 @@ public:
     }
 
 private:
-    enum Completion : unsigned { Running, Waiting, Done };
+    enum Completion : unsigned { Pending, Running, Waiting, Done };
     struct alignas(64) WorkerSlot {
         std::atomic<uint64_t> epoch{0};
         std::atomic<unsigned> completion{Done};

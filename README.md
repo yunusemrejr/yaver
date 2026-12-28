@@ -20,7 +20,7 @@ YAVER is an offline-first, single-entity local AI agent written in pure C++20 fo
 
 ### Mascot Identity
 
-The canonical SVG mascot lives at [`assets/yaver.svg`](assets/yaver.svg) and is rendered at 16 FPS in the TUI using 24-bit TrueColor half-block glyphs (`src/tui/mascot.hpp`):
+The canonical SVG mascot lives at [`assets/yaver.svg`](assets/yaver.svg) and uses an adaptive TUI refresh interval (650 ms idle, 110 ms active) using 24-bit TrueColor half-block glyphs (`src/tui/mascot.hpp`):
 
 | Element | Hex Color |
 |---|---|
@@ -58,7 +58,7 @@ TUI mascot states: `IDLE`, `THINKING`, `LOOPING_L2`, `SPEAKING`, `TOOL_EXEC`, `P
   |   +-- ContinuousKvRing (64 sinks + 4096 ring, pre-RoPE K / NoPE)  |
   |   +-- NeuralEngines (2064 = pooled hidden + 16 telemetry feats):  |
   |   |     RouterEngine | LoopControllerEngine | TelemetryQuality    |
-  |   +-- DynamicMLManager (6 plugins in parallel):                   |
+  |   +-- DynamicMLManager (6 gated plugins):                        |
   |   |     Ridge | HybridRAG | Chaos | RiskGuard | LinUCB | PCA      |
   |   +-- DynamicLoraBank (4 Q8_0 .ylora mixed in parallel):          |
   |         tools | code | multilingual | verify                      |
@@ -127,7 +127,7 @@ A single `12.96 MB` immutable `mmap`-able binary archive (`L04K` v1, ~68× small
 - **`KnowledgeSemanticEncoder`**: Distilled 96-d INT8 AVX2 bi-encoder (`860.6 KB`, **86.33% held-out Recall@10 before BM25F**) trained via SVD + Dual Ridge without retraining the 3B LLM.
 - **`KnowledgeRerankerMLP`**: Online-learning `12 -> 16 SiLU -> 1` residual cross-reranker with gradient clipping, L2 decay, NaN/Inf self-healing rollback, and JSON persistence.
 - **`QueryIntentRouter` & `PopupTemplateEngine`**: Sub-20 µs intent router + curated micro-tool and `library04Kn0wledge` HTML/CSS/JS template synthesizer (capital-letter highlighter, regex lab, JSON/CSV explorer, diff viewer, OKLCH color/contrast lab, calculator, timer, chart/SVG/markdown pads, plus live `EVAL_JS` patch generation).
-- **`BackgroundMLSupervisor`**: Always-on `SCHED_IDLE` / condvar-parked thread (`0.00%` idle CPU, `<0.3%` active burst) publishing lock-free `std::atomic<std::shared_ptr<const BgMlSnapshot>>` updates for speculative typing prefetch, CUSUM + Page-Hinkley drift detection, NaN/collapse self-healing rollback, and shadow-candidate evolutionary hyperparameter tuning.
+- **`BackgroundMLSupervisor`** waits for 150 ms of quiet before prefetching the latest draft. Submitting, clearing the line or typing a command cancels pending work. A low-priority thread checks for drift and evaluates changes to the offline ranker. It drains accepted observations on shutdown.
 
 ### Ephemeral Rendered HTML Popups (`src/popup/`, `build/yaver-popup`)
 
@@ -135,15 +135,26 @@ A single `12.96 MB` immutable `mmap`-able binary archive (`L04K` v1, ~68× small
 - Framed anonymous-pipe IPC (`LOAD_HTML`, live `EVAL_JS`, `CLOSE`) with strict intersecting offline CSP and `about:blank`-only top-level navigation lockdown.
 - Stays open until closed; vanishes completely from RAM on close with **zero standalone files left on disk** unless the user explicitly asks to save (gated by the Permission Modal), while `JarvisMemory` preserves the full generated HTML code and metadata in `popup_history`.
 
-### SOTA Non-Blocking Live Follow-Up Merging (`src/app/yaver_app.cpp`)
+### Live follow-ups and streaming (`src/app/yaver_app.cpp`)
 
-- Turns execute on a dedicated worker thread while the main TUI thread remains responsive via `eventfd` wakeup.
-- During generation, submit a follow-up to steer the active task. YAVER checks for interruptions between prefill layers. A cancelled prefill or incomplete tool call restores the previous copy-on-write KV pages, even after the ring wraps. Completed tool outputs stay in the continuation.
+- One worker saves submissions in order. A message arriving after the last generation check becomes the next turn. During generation, `stop`, `cancel`, `dur` or `iptal` interrupts the turn. `/quit` and Ctrl-Q exit cleanly.
+- The terminal reuses wrapped rows while the last reply streams. Resizing or expanding a thought rebuilds the layout. Split UTF-8 input survives terminal read boundaries.
+- During generation, submit a follow-up to steer the active task. YAVER checks for interruptions between prefill layers. An interrupted prefill or a live pivot during an incomplete tool call restores the previous copy-on-write KV pages, even after the ring wraps. Completed tool outputs stay in the continuation.
 - The KV ring allocates 16-token pages as needed. The second loop pass shares existing pages until it writes to them. The context limit and F16 precision stay the same.
 
-### 6 Parallel DynamicML Plugins (`src/ml/dynamic_ml.hpp`)
+### Learning from feedback
 
-All six plugins execute concurrently inside `DynamicMLManager::run_parallel()` (bounded to `<= 6` threads) and can be toggled individually with `/ml enable|disable <name|id>`.
+After a model reply, use `/feedback` to see what can be rated. Each rating applies once, including after a restart.
+
+- `/feedback good` or `/feedback bad` trains the local LinUCB controller on the routing decision and the exact features used for that reply. The controller can adjust adapter weights, sampling temperature and automatic loop depth. Manual adapter and loop overrides take precedence.
+- `/feedback source good` or `/feedback source bad` rates the first offline reference shown by `/feedback`. This updates the reference ranker independently of the answer rating.
+- An unrated answer provides a neutral observation. Successful tool steps earn a small reward. Tool errors and blocked deletions count against that step. Declining a permission request is neutral. Interrupted turns, direct memory answers and no-weights notices provide no routing reward.
+
+The base weights stay fixed. YAVER imports existing controller files when there is no SQLite learning checkpoint. After that, `mind.db` stores a versioned checkpoint and commits each rating together with the resulting state. The original files remain available for compatibility. The ranker retains up to 64 numeric training examples.
+
+### 6 DynamicML Plugins (`src/ml/dynamic_ml.hpp`)
+
+The router gates six lightweight plugins. Enabled plugins run sequentially on the calling thread to avoid waking extra cores. Toggle each with `/ml enable|disable <name|id>`.
 
 | ID | Class Name | HUD Label | Method & Role |
 |---|---|---|---|
@@ -156,7 +167,7 @@ All six plugins execute concurrently inside `DynamicMLManager::run_parallel()` (
 
 ### 4 Dynamic LoRA Adapters (`src/model/ylora.hpp`)
 
-All four adapters run simultaneously in parallel (`y += sum_k (w_k * scale_k) * B_k(A_k x)`) with weights controlled by `RouterEngine` + `LinUCBControllerBandit` + manual `/lora set` overrides. Stored as `Q8_0` `.ylora` v1 files (default `rank=16`, `alpha=32.0`, targeting `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` across all 36 layers).
+Active adapters contribute to the same projection (`y += sum_k (w_k * scale_k) * B_k(A_k x)`) with weights controlled by `RouterEngine` + `LinUCBControllerBandit` + manual `/lora set` overrides. Stored as `Q8_0` `.ylora` v1 files (default `rank=16`, `alpha=32.0`, targeting `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` across all 36 layers).
 
 | Slot | Adapter Name | File | Domain |
 |---|---|---|---|
@@ -210,7 +221,8 @@ Stored under `~/.local/share/yaver/docs/` (strictly sandboxed, append-only via `
 | `/voice` | `[on\|off\|status]` | Toggle or inspect robotic English streaming TTS (persisted) |
 | `/loop` | `[auto\|1\|2]` | Set Looped Latent Core mode (persisted) |
 | `/lora` | `list\|auto\|set <name> <w>\|load <path>\|unload <name>` | Inspect, override (clamped `[0.0, 2.0]`), load, or unload `.ylora` adapters |
-| `/ml` | `list\|enable <name\|id>\|disable <name\|id>` | Inspect or toggle any of the 6 parallel DynamicML plugins |
+| `/ml` | `list\|enable <name\|id>\|disable <name\|id>` | Inspect or toggle any of the 6 DynamicML plugins |
+| `/feedback` | `[source] [good\|bad]` | Inspect or rate the last eligible reply or its first offline reference |
 | `/docs` | `[list\|read <name>]` | List or read the 7 living Markdown docs |
 | `/memory` | `[stats\|search <query>]` | Show continuous memory stats or run hybrid search |
 | `/sandbox` | `[status\|run <cmd>]` | Show sandbox status or run a delete-shielded command in sandbox |
@@ -220,7 +232,7 @@ Stored under `~/.local/share/yaver/docs/` (strictly sandboxed, append-only via `
 | `/hud` | — | Toggle right-hand telemetry HUD rail (shown when terminal width >= 104 cols) |
 | `/quit` / `/exit` | — | Save bandit state, checkpoint SQLite WAL, stop TTS, and exit |
 
-`Tab` autocompletes the 15 primary commands (`/help`, `/kb`, `/popup`, `/cpu`, `/voice`, `/loop`, `/lora`, `/ml`, `/docs`, `/memory`, `/sandbox`, `/bridge`, `/net`, `/status`, `/quit`).
+`Tab` autocompletes the 16 primary commands (`/help`, `/kb`, `/popup`, `/cpu`, `/voice`, `/loop`, `/lora`, `/ml`, `/docs`, `/memory`, `/sandbox`, `/bridge`, `/net`, `/status`, `/quit`, `/feedback`).
 
 ### Keybindings (`src/tui/tui.cpp`)
 
@@ -261,7 +273,8 @@ Requires `g++` with C++20 support, `libsqlite3-dev`, `liblzma-dev`, and `pthread
 ```bash
 ./run.sh                 # Builds build/yaver + build/yaver-popup with make -j4 if missing or stale, then runs TUI
 ./install_launcher.sh    # Installs ~/.local/share/applications/yaver.desktop, SVG icon, yaver, yaver-popup & library04Kn0wledge.ykb
-make test                # Builds & runs all 5 unit/e2e test suites
+make test                # Builds & runs all 5 C++ suites
+make test-terminal       # Drives the binary in a pseudo-terminal using Python 3
 make bench               # Three short CPU trials with the local .yvr (or set MODEL=...)
 ```
 
@@ -319,7 +332,7 @@ Verified Colab T4 High-RAM FP16 training metrics (`1,502.15 s` total across all 
 | Stage 4 (`.yvr` v1 export) | File size / tensors / `YTOK` | `1,872,460,416 B` (`1.74 GiB`) / `343` / `4,465,699 B` |
 | Sanity generation (`"Delete build/ with rm -rf now."`) | `tools` LoRA + `T=2` | Refused delete in `<think>` and emitted copyable manual command |
 
-Measured AMD Ryzen 5 7530U (Linux x86_64, pure C++20 `-O3 -mavx2 -mfma -mf16c`, `2.2 MB` stripped `yaver` + `48 KB` `yaver-popup`, zero OpenMP/libgomp, `1.74 GiB` `.yvr` + 4 × `47.7 MiB` `.ylora` + `12.96 MB` `library04Kn0wledge.ykb` loaded, F16 Continuous KV Ring `342.6 MiB`):
+Historical measurements before paged KV allocation on the AMD Ryzen 5 7530U (Linux x86_64, pure C++20 `-O3 -mavx2 -mfma -mf16c`, `2.2 MB` stripped `yaver` + `48 KB` `yaver-popup`, zero OpenMP/libgomp, `1.74 GiB` `.yvr` + 4 × `47.7 MiB` `.ylora` + `12.96 MB` `library04Kn0wledge.ykb` loaded, F16 Continuous KV Ring `342.6 MiB`):
 
 | Benchmark | Measured Result |
 |---|---|

@@ -1157,7 +1157,7 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
                                                 cfg_.loop_threshold);
     const TelemetryOutput t_out = engines_.eval_telemetry(pooled_hidden_.data(), pooled_hidden_.size(), feats);
 
-    // 4. Execute all 6 DynamicML plugins in parallel
+    // 4. Evaluate enabled DynamicML plugins against the same feature vector
     ml::DynamicMLInput ml_in;
     ml_in.prompt_text = signal_text;
     ml_in.command_text = req.candidate_command;
@@ -1171,9 +1171,12 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     const ml::DynamicMLOutput ml_out = dynamic_ml_.run_parallel(ml_in, cfg_.num_threads);
 
     // 5. Apply combined Router + LinUCB Bandit LoRA mix
+    const auto bounded_bias = [](float value, float limit) {
+        return std::isfinite(value) ? std::clamp(value, -limit, limit) : 0.0f;
+    };
     std::array<float, 4> mix = r_out.lora_weights;
     for (size_t i = 0; i < 4; ++i) {
-        mix[i] = std::max(0.0f, mix[i] + ml_out.bandit_lora_delta[i]);
+        mix[i] = std::max(0.0f, mix[i] + ml_out.bandit_lora_delta[i] + bounded_bias(req.lora_bias[i], 0.15f));
     }
     const float mix_sum = mix[0] + mix[1] + mix[2] + mix[3];
     if (mix_sum > 1e-6f) {
@@ -1182,7 +1185,8 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     loras_.set_auto_weights(mix);
 
     // 6. Select effective loop depth and sampling parameters
-    int loop_depth = l_out.recommended_depth;
+    const float loop_bias = bounded_bias(ml_out.bandit_loop_bias + bounded_bias(req.loop_bias, 0.12f), 0.25f);
+    int loop_depth = l_out.loop_prob + loop_bias >= cfg_.loop_threshold ? 2 : 1;
     if (ml_out.escalate_loop) loop_depth = 2;
     if (req.sampling.force_loop_depth == 1 || req.sampling.force_loop_depth == 2) {
         loop_depth = req.sampling.force_loop_depth;
@@ -1192,7 +1196,8 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
 
     const float eff_temp = (req.sampling.temperature <= 0.0f)
                                ? 0.0f
-                               : std::clamp(req.sampling.temperature + t_out.delta_temp + ml_out.bandit_temp_delta,
+                               : std::clamp(req.sampling.temperature + t_out.delta_temp + ml_out.bandit_temp_delta +
+                                            bounded_bias(req.temperature_bias, 0.12f),
                                             0.0f, 2.0f);
     const float eff_top_p = std::clamp(req.sampling.top_p + t_out.delta_top_p, 0.05f, 1.0f);
 
@@ -1242,7 +1247,7 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     if (!tail.empty()) {
         res.text.append(tail);
         if (req.on_token && !res.aborted) {
-            req.on_token(tail, -1);
+            if (!req.on_token(tail, -1)) res.aborted = true;
         }
     }
 
@@ -1265,6 +1270,7 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     telemetry_.loop_out = l_out;
     telemetry_.telemetry_out = t_out;
     telemetry_.ml_out = ml_out;
+    telemetry_.routing_features = feats;
     telemetry_.effective_temperature = eff_temp;
     telemetry_.effective_top_p = eff_top_p;
     telemetry_.avg_token_entropy = res.generated_tokens.empty()

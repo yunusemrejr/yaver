@@ -87,6 +87,10 @@ struct RerankFeatures {
     float template_affinity = 0.0f; // [10] interactive UI/HTML query affinity
     float intent_alignment = 0.0f;  // [11] QueryIntentRouter source alignment
 
+    static RerankFeatures from_array(const std::array<float, kDim>& v) noexcept {
+        return {v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]};
+    }
+
     std::array<float, kDim> to_array() const noexcept {
         return {bm25_norm, semantic_cos, title_exact, tag_overlap,
                 src_wiki, src_skill, src_component, src_template,

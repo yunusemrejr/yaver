@@ -22,6 +22,13 @@ struct TurnRecord {
     std::vector<float> emb; // optional float32 embedding
 };
 
+struct LearningState {
+    int64_t revision = 0;
+    std::string bandit;
+    std::string reranker;
+    std::string supervisor;
+};
+
 struct FactRecord {
     int64_t id = 0;
     int64_t ts = 0;
@@ -114,6 +121,10 @@ public:
                                          const std::vector<float>& query_emb = {},
                                          size_t top_k = 8) const;
 
+    // A rating and the learned weights it produced commit together.
+    bool load_learning_state(LearningState& state) const;
+    bool save_learning_state(const LearningState& state, const TurnRecord* expected = nullptr,
+                             std::string_view metadata = {});
     std::vector<TurnRecord> get_recent_turns(size_t limit = 10) const;
     std::vector<FactRecord> get_facts(size_t limit = 50) const;
 

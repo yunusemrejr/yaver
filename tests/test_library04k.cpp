@@ -173,6 +173,15 @@ void test_real_archive_and_recall() {
     CHECK(!ctx.empty() && ctx.size() <= 1900, "context injection respects max_chars budget");
     CHECK(!inj_hits.empty(), "context injection returned hits");
 
+    for (const auto& hit : inj_hits) {
+        CHECK(ctx.find(hit.id) != std::string::npos, "Return only references actually included");
+    }
+    CHECK(lib.build_context_injection("BM25 ranking inverted index", 15, 4, &inj_hits).empty() &&
+          inj_hits.empty(), "Insufficient context budget must leave no phantom references");
+    const auto brief = lib.build_context_injection("BM25 ranking inverted index", 150, 4, &inj_hits);
+    CHECK(brief.size() <= 150 && inj_hits.size() == 1 && brief.find(inj_hits[0].id) != std::string::npos,
+          "Small budgets should credit only the first included reference");
+
     // Source filtering & list_templates
     const auto tpls = lib.list_templates("landing page", 10);
     CHECK(!tpls.empty(), "list_templates returned HTML templates");
@@ -380,6 +389,16 @@ void test_reranker_and_bg_supervisor_low_cpu() {
     BackgroundMLSupervisor sup2;
     CHECK(sup2.load_state(st_path), "load_state succeeded");
     CHECK(sup2.snapshot()->observations == snap->observations, "Restored observation count");
+    const auto original = sup2.to_json();
+    CHECK(original.at("replay").as_array().size() == 16, "Ratings survive a restart");
+    sup2.rate_reference(0, f_good, true);
+    CHECK(sup2.to_json().at("replay").as_array().size() == 17, "Rating adds one sample");
+    CHECK(sup2.from_json(original) && sup2.to_json().at("replay").as_array().size() == 16,
+          "Rolling back rejected feedback must also restore replay");
+    auto invalid = original;
+    invalid["replay"][size_t{0}][size_t{12}] = -1;
+    CHECK(!sup2.from_json(invalid) && sup2.to_json().at("replay").as_array().size() == 16,
+          "Invalid feedback cannot replace a valid checkpoint");
     std::error_code ec;
     fs::remove(st_path, ec);
 

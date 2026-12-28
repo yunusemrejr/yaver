@@ -95,6 +95,7 @@ public:
 
     // Apply the turn before the app checkpoints its state. Expensive evolution stays off-thread.
     void observe_turn(const BgMlObservation& obs);
+    void rate_reference(int source, const RerankFeatures& features, bool helpful);
 
     bool save_state(const std::string& path) const;
     bool load_state(const std::string& path);
@@ -110,6 +111,8 @@ private:
     };
 
     void worker_loop();
+    void learn_reference_locked(const RerankFeatures& features, float target);
+    void adjust_source_locked(int source, float reward);
     void process_observation_locked(const BgMlObservation& obs);
     void run_health_and_evolution_locked();
     void publish_snapshot_locked(std::string_view event_label);

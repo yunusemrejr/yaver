@@ -79,6 +79,10 @@ void ComputePool::worker_main(int worker_idx) {
         seen_epoch = cur_epoch;
         if (shutdown_.load(std::memory_order_acquire)) return;
 
+        // A delayed wake can outlive its dispatch. Only a successful claim grants
+        // access to the current caller's stack, range and function pointer.
+        unsigned pending = Pending;
+        if (!slot.completion.compare_exchange_strong(pending, Running, std::memory_order_acquire)) continue;
         const RangeFn fn = cur_fn_;
         void* const ctx = cur_ctx_;
         const int b = slot.begin;
@@ -128,7 +132,7 @@ void ComputePool::parallel_for_raw(int total_items, int num_threads, RangeFn fn,
         slot.begin = cursor;
         slot.end = cursor + sz;
         cursor += sz;
-        slot.completion.store(Running, std::memory_order_relaxed);
+        slot.completion.store(Pending, std::memory_order_release);
         slot.epoch.fetch_add(1, std::memory_order_release);
         slot.epoch.notify_one();
     }
@@ -136,6 +140,18 @@ void ComputePool::parallel_for_raw(int total_items, int num_threads, RangeFn fn,
     // Execute caller slice immediately
     if (main_end > 0) {
         fn(ctx, 0, main_end);
+    }
+
+    // Under load the OS may not schedule a worker before the caller has
+    // finished. Reclaim its unstarted slice. For striped work all rows may
+    // already have been claimed, so this is usually just one counter read.
+    for (int w = 0; w < num_workers; ++w) {
+        auto& slot = slots_[w];
+        unsigned pending = Pending;
+        if (slot.completion.load(std::memory_order_relaxed) == Pending &&
+            slot.completion.compare_exchange_strong(pending, Done, std::memory_order_acq_rel)) {
+            fn(ctx, slot.begin, slot.end);
+        }
     }
 
     // A short imbalance is common. If a worker is preempted, park the

@@ -82,3 +82,7 @@ bench: $(BUILD_DIR)/bench_runtime
 
 $(BUILD_DIR)/bench_runtime: tools/bench_runtime.cpp $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+
+.PHONY: test-terminal
+test-terminal: $(BIN)
+	python3 tests/test_terminal.py $(BIN)

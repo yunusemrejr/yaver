@@ -480,11 +480,7 @@ void BackgroundMLSupervisor::process_observation_locked(const BgMlObservation& o
     state_.ema_entropy = (1.0f - alpha) * state_.ema_entropy + alpha * entropy;
 
     // 2. Gentle online source & LoRA prior updates.
-    if (obs.top_source >= 0 && obs.top_source < 4) {
-        const size_t idx = static_cast<size_t>(obs.top_source);
-        const float delta = (reward - 0.5f) * 0.08f;
-        state_.source_priors[idx] = std::clamp(state_.source_priors[idx] + delta, 0.55f, 1.65f);
-    }
+    adjust_source_locked(obs.top_source, reward);
 
     // [0]: tools, [1]: code/popup, [2]: multilingual/general, [3]: verify
     if (!obs.tool_ok) {
@@ -502,11 +498,6 @@ void BackgroundMLSupervisor::process_observation_locked(const BgMlObservation& o
         state_.lora_priors[3] *= 0.98f;
     }
     state_.lora_priors[2] *= 0.99f;
-
-    // Adjust knowledge weight subtly based on reward when a knowledge source was used.
-    if (obs.top_source >= 0 && obs.top_source < 4) {
-        state_.knowledge_weight = std::clamp(state_.knowledge_weight + (reward - 0.5f) * 0.04f, 0.60f, 1.50f);
-    }
 
     // 3. Two-sided CUSUM + Page-Hinkley concept-drift detectors on reward stream.
     const float residual = reward - ph_mean_;
@@ -568,19 +559,36 @@ void BackgroundMLSupervisor::process_observation_locked(const BgMlObservation& o
 
     // 4. Online reranker feedback + bounded replay buffer for evolutionary shadow eval.
     for (const auto& [feat, raw_target] : obs.rerank_feedback) {
-        if (!features_finite(feat) || !std::isfinite(raw_target)) {
-            ++state_.heals_performed;
-            continue;
-        }
-        const float target = std::clamp(raw_target, 0.0f, 1.0f);
-        if (reranker_) {
-            reranker_->update_feedback(feat, target);
-        }
-        if (replay_buf_.size() >= kMaxReplayBuf) {
-            replay_buf_.pop_front();
-        }
-        replay_buf_.emplace_back(feat, target);
+        learn_reference_locked(feat, raw_target);
     }
+}
+
+void BackgroundMLSupervisor::learn_reference_locked(const RerankFeatures& feat, float raw_target) {
+    if (!features_finite(feat) || !std::isfinite(raw_target)) {
+        ++state_.heals_performed;
+        return;
+    }
+    const float target = std::clamp(raw_target, 0.0f, 1.0f);
+    if (reranker_) reranker_->update_feedback(feat, target);
+    if (replay_buf_.size() >= kMaxReplayBuf) replay_buf_.pop_front();
+    replay_buf_.emplace_back(feat, target);
+}
+
+void BackgroundMLSupervisor::adjust_source_locked(int source, float reward) {
+    if (source < 0 || source >= static_cast<int>(state_.source_priors.size())) return;
+    float& prior = state_.source_priors[static_cast<size_t>(source)];
+    prior = std::clamp(prior + (reward - 0.5f) * 0.08f, 0.55f, 1.65f);
+    state_.knowledge_weight = std::clamp(state_.knowledge_weight + (reward - 0.5f) * 0.04f, 0.60f, 1.50f);
+}
+
+void BackgroundMLSupervisor::rate_reference(int source, const RerankFeatures& features, bool helpful) {
+    if (source < 0 || source >= 4 || !features_finite(features)) return;
+    const float target = helpful ? 1.0f : 0.0f;
+    std::lock_guard<std::mutex> lk(mu_);
+    // A reference rating says nothing about tool success, latency or generation quality.
+    learn_reference_locked(features, target);
+    adjust_source_locked(source, target);
+    publish_snapshot_locked("reference_rating");
 }
 
 void BackgroundMLSupervisor::run_health_and_evolution_locked() {
@@ -700,6 +708,14 @@ json::Value BackgroundMLSupervisor::to_json() const {
     root["lora_priors"] = array_to_json(state_.lora_priors);
     root["evolved_rerank_scales"] = array_to_json(state_.evolved_rerank_scales);
 
+    // Only numeric ranking signals are retained, never the query or reference text.
+    auto replay = json::Value::make_array();
+    for (const auto& [features, reward] : replay_buf_) {
+        auto row = array_to_json(features.to_array());
+        row.push_back(static_cast<double>(reward));
+        replay.push_back(std::move(row));
+    }
+    root["replay"] = std::move(replay);
     root["bg_cpu_ratio"] = state_.bg_cpu_ratio;
     root["last_event"] = state_.last_event;
 
@@ -772,9 +788,27 @@ bool BackgroundMLSupervisor::from_json(const json::Value& v) {
         has_rng = (parsed_rng != 0);
     }
 
+    decltype(replay_buf_) replay;
+    if (v.contains("replay")) {
+        const auto& rows = v.at("replay");
+        if (!rows.is_array() || rows.as_array().size() > kMaxReplayBuf) return false;
+        for (const auto& row : rows.as_array()) {
+            std::array<float, RerankFeatures::kDim> values{};
+            if (!row.is_array() || row.as_array().size() != values.size() + 1) return false;
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (!row[i].is_number() || !std::isfinite(row[i].as_number()) ||
+                    std::fabs(row[i].as_number()) > 1e4) return false;
+                values[i] = static_cast<float>(row[i].as_number());
+            }
+            const double reward = row[values.size()].as_number(-1);
+            if (!std::isfinite(reward) || reward < 0 || reward > 1) return false;
+            replay.emplace_back(RerankFeatures::from_array(values), static_cast<float>(reward));
+        }
+    }
     if (!is_snapshot_healthy(loaded)) return false;
 
     std::lock_guard<std::mutex> lk(mu_);
+    replay_buf_ = std::move(replay);
     state_ = std::move(loaded);
     healthy_state_ = state_;
     ph_mean_ = ph_mean;

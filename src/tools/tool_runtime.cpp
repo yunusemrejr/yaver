@@ -828,18 +828,14 @@ std::vector<ParsedToolCall> ToolRuntime::parse_tool_calls(std::string_view text,
             continue;
         }
         json::Value args = json::Value::make_object();
-        if (val.contains("arguments")) {
-            const auto& a = val["arguments"];
+        if (val.contains("arguments") || val.contains("args")) {
+            const auto& a = val.at(val.contains("arguments") ? "arguments" : "args");
             if (a.is_object()) {
                 args = a;
-            } else if (a.is_string()) {
-                json::Value parsed_args;
-                if (json::parse(a.as_string(), parsed_args, nullptr) && parsed_args.is_object()) {
-                    args = std::move(parsed_args);
-                }
+            } else if (!a.is_string() || !json::parse(a.as_string(), args, nullptr) || !args.is_object()) {
+                if (errors) errors->push_back("<tool_call> arguments must be a JSON object");
+                continue;
             }
-        } else if (val.contains("args") && val["args"].is_object()) {
-            args = val["args"];
         }
         ParsedToolCall tc;
         tc.name = name;

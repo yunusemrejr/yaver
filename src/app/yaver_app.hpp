@@ -127,6 +127,7 @@ private:
     std::string cmd_kb(std::string_view arg);
     std::string cmd_popup(std::string_view arg);
     std::string cmd_lora(std::string_view arg);
+    std::string cmd_feedback(std::string_view arg);
     std::string cmd_ml(std::string_view arg);
     std::string cmd_docs(std::string_view arg);
     std::string cmd_memory(std::string_view arg);
@@ -136,7 +137,9 @@ private:
     std::string cmd_status() const;
 
     std::string run_agent_turn(std::string_view user_text);
+    bool enqueue_followup(std::string text, bool require_busy);
     std::string drain_live_followups();
+    bool cancelled() const noexcept;
     void maybe_open_assisted_popup(std::string_view active_user_text,
                                    std::string_view assistant_output,
                                    bool wants_file_save);
@@ -149,8 +152,15 @@ private:
     void restore_history_to_tui();
     void refresh_sandbox_counts_cache();
     void update_sandbox_counts(uint32_t& sandbox_files, uint32_t& bridged_files) const;
-    void save_bandit_state() const;
-    void save_knowledge_ml_state() const;
+    memory::LearningState capture_learning() const;
+    bool restore_learning(const memory::LearningState& state);
+    bool refresh_learning();
+    bool save_learning(const memory::TurnRecord* expected = nullptr, std::string_view metadata = {});
+    int64_t learning_revision_ = 0;
+    uint64_t saved_bandit_updates_ = 0;
+    uint64_t saved_observations_ = 0;
+    uint64_t saved_evolutions_ = 0;
+    uint64_t saved_heals_ = 0;
 
     void install_signal_handlers();
     void restore_signal_handlers();

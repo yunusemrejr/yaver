@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <sstream>
 
 namespace yaver::ml {
 namespace {
@@ -407,8 +408,8 @@ void ChaosAnomalyDetector::evaluate(const DynamicMLInput& in, DynamicMLOutput& o
     }
 
     const float ent_score = std::clamp(in.token_entropy / 8.0f, 0.0f, 1.0f);
-    const float punct_chaos = in.features[6];
-    const float err_chaos = in.features[9];
+    const float punct_chaos = in.features[7];
+    const float err_chaos = in.features[13];
     const float mahal_norm = std::clamp(mahal / 3.0f, 0.0f, 1.0f);
 
     const float chaos = std::clamp(0.40f * mahal_norm + 0.25f * punct_chaos +
@@ -628,6 +629,8 @@ int LinUCBControllerBandit::select_arm(const std::array<float, CTX_DIM>& ctx, fl
 
 void LinUCBControllerBandit::update(int arm, const std::array<float, CTX_DIM>& ctx, float reward) {
     if (arm < 0 || static_cast<size_t>(arm) >= NUM_ARMS) return;
+    if (!std::isfinite(reward) ||
+        !std::all_of(ctx.begin(), ctx.end(), [](float x) { return std::isfinite(x); })) return;
     const double r = static_cast<double>(std::clamp(reward, -1.0f, 1.0f));
     std::lock_guard<std::mutex> lock(mu_);
     ArmState& st = arms_[static_cast<size_t>(arm)];
@@ -642,11 +645,9 @@ void LinUCBControllerBandit::update(int arm, const std::array<float, CTX_DIM>& c
     ++total_updates_;
 }
 
-bool LinUCBControllerBandit::save_state(const std::string& path) const {
+std::string LinUCBControllerBandit::serialize_state() const {
     std::lock_guard<std::mutex> lock(mu_);
-    const std::string tmp = path + ".tmp";
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
+    std::ostringstream out(std::ios::binary | std::ios::out);
 
     std::vector<uint8_t> payload;
     payload.reserve(sizeof(arms_) + sizeof(total_updates_) + sizeof(alpha_));
@@ -673,16 +674,31 @@ bool LinUCBControllerBandit::save_state(const std::string& path) const {
     out.write(reinterpret_cast<const char*>(&ctx_d), sizeof(ctx_d));
     out.write(reinterpret_cast<const char*>(&csum), sizeof(csum));
     out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-    out.flush();
+    return std::move(out).str();
+}
+
+bool LinUCBControllerBandit::save_state(const std::string& path) const {
+    const auto bytes = serialize_state();
+    const std::string tmp = path + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) return false;
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     out.close();
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
+    return out && std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 bool LinUCBControllerBandit::load_state(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
 
+    std::string bytes(1024 * 64, '\0');
+    in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    bytes.resize(static_cast<size_t>(in.gcount()));
+    return restore_state(bytes);
+}
+
+bool LinUCBControllerBandit::restore_state(const std::string& bytes) {
+    std::istringstream in(bytes, std::ios::binary | std::ios::in);
     char magic[8]{};
     uint32_t ver = 0, n_arms = 0, ctx_d = 0;
     uint64_t csum = 0;
@@ -719,6 +735,9 @@ bool LinUCBControllerBandit::load_state(const std::string& path) {
         read(st.A.data(), sizeof(st.A));
         read(st.b.data(), sizeof(st.b));
         read(&st.pulls, sizeof(st.pulls));
+        const auto finite = [](double x) { return std::isfinite(x); };
+        if (!std::all_of(st.A.begin(), st.A.end(), finite) ||
+            !std::all_of(st.b.begin(), st.b.end(), finite)) return false;
     }
 
     if (!std::isfinite(new_alpha) || new_alpha <= 0.0f) return false;

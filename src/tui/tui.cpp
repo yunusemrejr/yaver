@@ -150,9 +150,9 @@ constexpr const char* kBgCode = "\x1b[48;2;22;28;36m";        // #161C24
 constexpr const char* kBgModal = "\x1b[48;2;20;27;36m";       // #141B24
 constexpr const char* kBgComposer = "\x1b[48;2;22;30;40m";    // #161E28
 
-constexpr std::array<const char*, 15> kSlashCommands = {
+constexpr std::array<const char*, 16> kSlashCommands = {
     "/help", "/kb", "/popup", "/cpu", "/voice", "/loop", "/lora", "/ml",
-    "/docs", "/memory", "/sandbox", "/bridge", "/net", "/status", "/quit"
+    "/docs", "/memory", "/sandbox", "/bridge", "/net", "/status", "/quit", "/feedback"
 };
 
 // Advance one UTF-8 character byte count (minimum 1)

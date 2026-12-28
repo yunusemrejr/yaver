@@ -258,13 +258,18 @@ public:
     int select_arm(const std::array<float, CTX_DIM>& ctx, float* ucb_out = nullptr) const;
     void update(int arm, const std::array<float, CTX_DIM>& ctx, float reward);
 
+    std::string serialize_state() const;
+    bool restore_state(const std::string& bytes);
     bool save_state(const std::string& path) const;
     bool load_state(const std::string& path);
 
     void evaluate(const DynamicMLInput& in, DynamicMLOutput& out) override;
     void reset() override;
 
-    uint64_t total_updates() const noexcept { return total_updates_; }
+    uint64_t total_updates() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return total_updates_;
+    }
 
 private:
     struct ArmState {

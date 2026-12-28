@@ -607,6 +607,11 @@ void test_tool_call_parser() {
     check(calls[1].name == "grep_text" && calls[1].arguments.get_string("pattern") == "Yaver",
           "parse_tool_calls call[1]");
     check(errs.size() == 1, "parse_tool_calls reports malformed block");
+    errs.clear();
+    const auto invalid = tools::ToolRuntime::parse_tool_calls(
+        R"(<tool_call>{"name":"list_dir","arguments":"{"}</tool_call>)"
+        R"(<tool_call>{"name":"list_dir","args":[]}</tool_call>)", &errs);
+    check(invalid.empty() && errs.size() == 2, "Malformed arguments cannot fall back to tool defaults");
 }
 
 void test_knowledge_and_popup_tools(const fs::path& ws, const fs::path& data_dir) {

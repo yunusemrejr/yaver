@@ -1,4 +1,5 @@
 #include "app/yaver_app.hpp"
+#include "app/turn_outcome.hpp"
 
 #include "tools/mini_json.hpp"
 #include "tools/proc_util.hpp"
@@ -508,12 +509,16 @@ bool YaverApp::init(std::string* err) {
         return false;
     }
 
-    // 2. Restore persisted LinUCB bandit state
-    const std::string bandit_path = memory_->bandit_state_path();
+    // Existing installs seed the first database checkpoint from the original files.
     std::error_code ec;
-    if (fs::exists(bandit_path, ec)) {
-        engine_.dynamic_ml().bandit().load_state(bandit_path);
+    if (!refresh_learning()) {
+        if (err) *err = "Could not load the saved learning state.";
+        return false;
     }
+    if (!learning_revision_ && fs::exists(memory_->bandit_state_path(), ec)) {
+        engine_.dynamic_ml().bandit().load_state(memory_->bandit_state_path());
+    }
+    saved_bandit_updates_ = engine_.dynamic_ml().bandit().total_updates();
 
     // 3. Restore persisted loop mode ("auto" | "1" | "2")
     const std::string loop_mode = memory_->get_state("loop_mode", "auto");
@@ -540,7 +545,7 @@ bool YaverApp::init(std::string* err) {
     }
 
     const std::string reranker_path = memory_->reranker_state_path();
-    if (fs::exists(reranker_path, ec)) {
+    if (!learning_revision_ && fs::exists(reranker_path, ec)) {
         const std::string raw = read_small_file(reranker_path, 512 * 1024);
         if (!raw.empty()) {
             json::Value rv;
@@ -551,10 +556,14 @@ bool YaverApp::init(std::string* err) {
     }
 
     const std::string bg_ml_path = memory_->bg_ml_state_path();
-    if (fs::exists(bg_ml_path, ec)) {
+    if (!learning_revision_ && fs::exists(bg_ml_path, ec)) {
         (void)bg_ml_.load_state(bg_ml_path);
     }
 
+    const auto saved = bg_ml_.snapshot();
+    saved_observations_ = saved->observations;
+    saved_evolutions_ = saved->evolutions_accepted;
+    saved_heals_ = saved->heals_performed;
     kb_.attach_reranker(&kb_reranker_);
     kb_.attach_bg_supervisor(&bg_ml_);
     bg_ml_.start(&kb_, &kb_reranker_, 15000);
@@ -759,16 +768,50 @@ void YaverApp::refresh_telemetry(tui::MascotState mascot_state, std::string_view
     tui_.set_telemetry(t);
 }
 
-void YaverApp::save_bandit_state() const {
-    if (!memory_) return;
-    engine_.dynamic_ml().bandit().save_state(memory_->bandit_state_path());
+memory::LearningState YaverApp::capture_learning() const {
+    return {learning_revision_, engine_.dynamic_ml().bandit().serialize_state(),
+            json::dump(kb_reranker_.to_json()), json::dump(bg_ml_.to_json())};
 }
 
-void YaverApp::save_knowledge_ml_state() const {
-    if (!memory_) return;
-    const std::string reranker_json = json::dump(kb_reranker_.to_json(), 2);
-    (void)util::atomic_write_file(memory_->reranker_state_path(), reranker_json, nullptr, 0600);
-    (void)bg_ml_.save_state(memory_->bg_ml_state_path());
+bool YaverApp::restore_learning(const memory::LearningState& state) {
+    json::Value reranker, supervisor;
+    if (!json::parse(state.reranker, reranker, nullptr) ||
+        !json::parse(state.supervisor, supervisor, nullptr) ||
+        !engine_.dynamic_ml().bandit().restore_state(state.bandit) ||
+        !kb_reranker_.from_json(reranker) || !bg_ml_.from_json(supervisor)) return false;
+    learning_revision_ = state.revision;
+    saved_bandit_updates_ = engine_.dynamic_ml().bandit().total_updates();
+    const auto saved = bg_ml_.snapshot();
+    saved_observations_ = saved->observations;
+    saved_evolutions_ = saved->evolutions_accepted;
+    saved_heals_ = saved->heals_performed;
+    return true;
+}
+
+bool YaverApp::refresh_learning() {
+    memory::LearningState state;
+    if (!memory_->load_learning_state(state)) return false;
+    return state.revision == learning_revision_ || restore_learning(state);
+}
+
+bool YaverApp::save_learning(const memory::TurnRecord* expected, std::string_view metadata) {
+    const auto saved = bg_ml_.snapshot();
+    const auto state = capture_learning();
+    if (!memory_->save_learning_state(state, expected, metadata)) return false;
+    ++learning_revision_;
+    saved_bandit_updates_ = engine_.dynamic_ml().bandit().total_updates();
+    saved_observations_ = saved->observations;
+    saved_evolutions_ = saved->evolutions_accepted;
+    saved_heals_ = saved->heals_performed;
+
+    // These files keep older clients readable. The database is authoritative on restart.
+    const bool bandit = util::atomic_write_file(memory_->bandit_state_path(), state.bandit, nullptr, 0600);
+    const bool ranker = util::atomic_write_file(memory_->reranker_state_path(), state.reranker, nullptr, 0600);
+    const bool bg = util::atomic_write_file(memory_->bg_ml_state_path(), state.supervisor, nullptr, 0600);
+    if (!bandit || !ranker || !bg) {
+        std::cerr << "[YAVER] Learning saved in SQLite. Could not refresh all legacy state files.\n";
+    }
+    return true;
 }
 
 void YaverApp::shutdown() {
@@ -793,14 +836,17 @@ void YaverApp::shutdown() {
     busy_.store(false, std::memory_order_release);
 
     bg_ml_.stop();
-    if (memory_) {
-        save_knowledge_ml_state();
+    const auto bg = bg_ml_.snapshot();
+    if (memory_ && initialized_.load() &&
+        (saved_bandit_updates_ != engine_.dynamic_ml().bandit().total_updates() ||
+         saved_observations_ != bg->observations || saved_evolutions_ != bg->evolutions_accepted ||
+         saved_heals_ != bg->heals_performed) && !save_learning()) {
+        std::cerr << "[YAVER] Could not checkpoint learning state: " << memory_->last_error() << '\n';
     }
     popups_.close_all();
 
     tui_.stop();
     if (memory_) {
-        save_bandit_state();
         if (engine_.is_ready()) {
             memory_->set_kv_cursor(engine_.kv_ring().total_pushed(0, 0));
         }
@@ -874,41 +920,55 @@ int YaverApp::run_prompt_mode() {
     return 0;
 }
 
-void YaverApp::submit_live_followup(std::string_view text) {
-    const std::string clean = trim(text);
-    if (clean.empty()) return;
+bool YaverApp::cancelled() const noexcept {
+    return g_stop_signal != 0 || quit_requested_.load(std::memory_order_acquire) ||
+           interrupted_.load(std::memory_order_acquire);
+}
 
-    if (memory_) {
-        memory_->record_turn_and_persist("user", clean, "", "{\"live_merge\":true}", memory_embedding(clean));
-    }
-
-    tui::ChatMessage lm;
-    lm.role = tui::MessageRole::LIVE_MERGE;
-    lm.title = "↳ You [LIVE MERGE]";
-    lm.content = sanitize_for_display(clean);
-    lm.timestamp = now_hhmm();
-    tui_.add_message(std::move(lm));
-
+bool YaverApp::enqueue_followup(std::string text, bool require_busy) {
+    if (text.empty()) return false;
     {
         std::lock_guard<std::mutex> lock(live_mu_);
-        live_followups_.push_back(clean);
+        if (require_busy && !busy_.load(std::memory_order_acquire)) return false;
+        live_followups_.push_back(std::move(text));
         has_live_followup_.store(true, std::memory_order_release);
     }
-
     tts_.stop_speaking();
     tui_.wake();
+    return true;
+}
+
+void YaverApp::submit_live_followup(std::string_view text) {
+    enqueue_followup(trim(text), false);
 }
 
 std::string YaverApp::drain_live_followups() {
-    std::string merged;
-    std::lock_guard<std::mutex> lock(live_mu_);
-    while (!live_followups_.empty()) {
-        if (!merged.empty()) merged.push_back('\n');
-        merged += live_followups_.front();
-        live_followups_.pop_front();
+    std::deque<std::string> pending;
+    {
+        std::lock_guard<std::mutex> lock(live_mu_);
+        pending.swap(live_followups_);
+        has_live_followup_.store(false, std::memory_order_release);
     }
-    has_live_followup_.store(false, std::memory_order_release);
-    return merged;
+    // Only the turn worker writes submissions, in the order the terminal received them.
+    std::string merged;
+    bool stop = false;
+    for (const auto& text : pending) {
+        stop |= is_stop_command(text);
+        const auto id = memory_->record_turn_and_persist("user", text, "", R"({"live_merge":true})",
+                                                         memory_embedding(text));
+        if (id <= 0) {
+            tui_.add_message({tui::MessageRole::SYSTEM, "Jarvis Memory",
+                              "Could not save follow-up. " + sanitize_for_display(memory_->last_error()),
+                              {}, false, now_hhmm()});
+            stop = true;
+            continue;
+        }
+        tui_.add_message({tui::MessageRole::LIVE_MERGE, "↳ You [LIVE MERGE]",
+                          sanitize_for_display(text), {}, false, now_hhmm()});
+        if (!merged.empty()) merged.push_back('\n');
+        merged += text;
+    }
+    return stop ? "stop" : merged;
 }
 
 int YaverApp::run_interactive_tui() {
@@ -923,19 +983,34 @@ int YaverApp::run_interactive_tui() {
         const std::string clean = trim(text);
         if (clean.empty()) return;
 
+        const auto cmd = clean.front() == '/' ? lower_ascii(split_first_word(clean).first) : "";
         if (busy_.load(std::memory_order_acquire)) {
-            if (is_instant_readonly_slash(clean)) {
+            if (cmd == "/quit" || cmd == "/exit" || is_instant_readonly_slash(clean)) {
                 (void)handle_slash_command(clean);
-            } else {
-                submit_live_followup(clean);
+                return;
             }
-            return;
+            if (!cmd.empty()) {
+                tui_.add_message({tui::MessageRole::SYSTEM, cmd,
+                                  "Wait for the current reply to finish, then retry this command.",
+                                  {}, false, now_hhmm()});
+                return;
+            }
+            if (is_stop_command(clean)) {
+                interrupted_.store(true, std::memory_order_release);
+                tts_.stop_speaking();
+                perm_cv_.notify_all();
+                tui_.add_message({tui::MessageRole::SYSTEM, "Live Steering", "Stopping the current turn.",
+                                  {}, false, now_hhmm()});
+                return;
+            }
+            if (enqueue_followup(clean, true)) return;
+            // The worker became idle while this submission was being classified.
         }
 
         // Dispatch permission-capable / potentially slow slash commands (/bridge, /sandbox)
         // on turn_thread_ so the main TUI thread NEVER blocks on perm_cv_.wait()!
         const bool needs_worker_slash =
-            (clean.starts_with("/bridge") || clean.starts_with("/sandbox"));
+            (cmd == "/bridge" || cmd == "/sandbox");
         if (clean.front() == '/' && !needs_worker_slash) {
             (void)handle_slash_command(clean);
             return;
@@ -945,19 +1020,30 @@ int YaverApp::run_interactive_tui() {
             turn_thread_.join();
         }
         interrupted_.store(false, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lock(live_mu_);
-            live_followups_.clear();
-            has_live_followup_.store(false, std::memory_order_release);
-        }
         busy_.store(true, std::memory_order_release);
-        turn_thread_ = std::thread([this, owned = clean, is_slash = (clean.front() == '/')] () {
-            if (is_slash) {
-                (void)handle_slash_command(owned);
-            } else {
-                (void)run_agent_turn(owned);
+        turn_thread_ = std::thread([this, owned = clean] () mutable {
+            for (;;) {
+                if (owned.front() == '/') (void)handle_slash_command(owned);
+                else (void)run_agent_turn(owned);
+                // Queue inspection and relinquishing the worker must be one operation.
+                std::unique_lock<std::mutex> lock(live_mu_);
+                if (live_followups_.empty()) {
+                    busy_.store(false, std::memory_order_release);
+                    break;
+                }
+                if (cancelled()) {
+                    lock.unlock();
+                    (void)drain_live_followups();
+                    lock.lock();
+                    if (live_followups_.empty()) {
+                        busy_.store(false, std::memory_order_release);
+                        break;
+                    }
+                }
+                owned = std::move(live_followups_.front());
+                live_followups_.pop_front();
+                has_live_followup_.store(!live_followups_.empty(), std::memory_order_release);
             }
-            busy_.store(false, std::memory_order_release);
             refresh_telemetry(sticky_mascot_ticks_.load(std::memory_order_acquire) > 0
                                   ? sticky_mascot_.load(std::memory_order_acquire)
                                   : tui::MascotState::IDLE);
@@ -1199,6 +1285,8 @@ std::string YaverApp::handle_slash_command(std::string_view raw) {
         reply = cmd_popup(arg);
     } else if (cmd == "/lora") {
         reply = cmd_lora(arg);
+    } else if (cmd == "/feedback") {
+        reply = cmd_feedback(arg);
     } else if (cmd == "/ml") {
         reply = cmd_ml(arg);
     } else if (cmd == "/docs") {
@@ -1260,8 +1348,9 @@ std::string YaverApp::cmd_help() const {
         "          close <id>|closeall]           Manage ephemeral HTML tool popups\n"
         "  /lora list|auto|set <name> <w>|\n"
         "        load <path>|unload <name>        Manage Dynamic LoRA adapters\n"
+        "  /feedback [source] good|bad             Rate the last reply or its first reference\n"
         "  /ml list|enable <name|id>|\n"
-        "      disable <name|id>                  Manage 6 parallel DynamicML plugins\n"
+        "      disable <name|id>                  Manage 6 DynamicML plugins\n"
         "  /docs [list|read <name>]               Inspect living Markdown knowledge docs\n"
         "  /memory [stats|search <query>]         Inspect/search continuous Jarvis memory\n"
         "  /sandbox [status|run <cmd>]            Run command in sandbox (delete-shielded)\n"
@@ -1272,7 +1361,8 @@ std::string YaverApp::cmd_help() const {
         "  /hud                                   Toggle right-hand HUD rail\n"
         "  /quit | /exit                          Flush memory & exit cleanly\n"
         "While busy: typing steers the live turn via KV-preserving merge; instant\n"
-        "read-only commands (/status, /kb, /popup list, /cpu, /hud, /voice) run immediately.\n"
+        "commands (/status, /kb, /popup list, /cpu, /hud, /voice) run immediately.\n"
+        "Type stop to interrupt, or /quit to exit. Retry other commands after the reply.\n"
         "Keys: Ctrl+Q quit · Ctrl+C interrupt · Tab autocomplete · Up/Down history · PgUp/PgDn scroll";
 }
 
@@ -1542,6 +1632,96 @@ std::string YaverApp::cmd_lora(std::string_view arg) {
         return "Unloaded LoRA adapter: " + rest;
     }
     return "Usage: /lora list|auto|set <name> <w>|load <path>|unload <name>";
+}
+
+namespace {
+
+template<size_t N>
+json::Value feature_array(const std::array<float, N>& features) {
+    auto out = json::Value::make_array();
+    for (float x : features) out.push_back(static_cast<double>(x));
+    return out;
+}
+
+template<size_t N>
+bool read_features(const json::Value& value, std::array<float, N>& out, float low, float high) {
+    if (!value.is_array() || value.as_array().size() != N) return false;
+    for (size_t i = 0; i < N; ++i) {
+        const double x = value[i].as_number(low - 1.0);
+        if (!std::isfinite(x) || x < low || x > high) return false;
+        out[i] = static_cast<float>(x);
+    }
+    return true;
+}
+
+} // namespace
+
+std::string YaverApp::cmd_feedback(std::string_view arg) {
+    const auto [kind, rest] = split_first_word(lower_ascii(arg));
+    const bool source = kind == "source";
+    const auto& rating = source ? rest : kind;
+    const std::string usage = "Rate the last reply with /feedback good or /feedback bad.";
+    if ((!source && !rest.empty()) || (!rating.empty() && rating != "good" && rating != "bad")) {
+        return usage + " Use /feedback source good or bad for its first reference.";
+    }
+    const auto turns = memory_->get_recent_turns(1);
+    json::Value meta;
+    if (turns.empty() || turns.front().role != "assistant" || turns.front().content.empty() ||
+        !json::parse(turns.front().metadata, meta, nullptr) || meta.get_bool("aborted", true) ||
+        (!meta.contains("routing_features") && !meta.contains("reference_features"))) {
+        return "No eligible model reply to rate.";
+    }
+    const auto& turn = turns.front();
+    const auto title = meta.get_string("reference_title");
+    if (source && title.empty()) return "The last reply had no offline reference.";
+    if (rating.empty()) {
+        std::string help;
+        if (meta.contains("routing_features")) help = meta.contains("reply_rating")
+            ? "Reply already rated." : usage;
+        if (!title.empty()) {
+            if (!help.empty()) help += "\n";
+            help += "First reference: " + title + " (" + meta.get_string("reference_id") + "). ";
+            help += meta.contains("source_rating") ? "Reference already rated."
+                : "Rate it with /feedback source good or /feedback source bad.";
+        }
+        return help;
+    }
+
+    const char* key = source ? "source_rating" : "reply_rating";
+    if (meta.contains(key)) return source ? "Reference already rated." : "Reply already rated.";
+    std::array<float, NeuralEngines::NUM_FEATURES> features{};
+    std::array<float, knowledge::RerankFeatures::kDim> ref{};
+    const auto arm = meta.get_int("routing_arm", -1);
+    const auto source_kind = meta.get_int("reference_kind", -1);
+    if (source) {
+        if (source_kind < 0 || source_kind >= 4 || source_kind != meta.get_double("reference_kind") ||
+            !read_features(meta.at("reference_features"), ref, -1.0f, 3.0f)) {
+            return "Missing or invalid reference information.";
+        }
+    } else {
+        if (!engine_.dynamic_ml().bandit().enabled()) return "Reply feedback is off while LinUCB is disabled.";
+        if (arm < 0 || arm >= static_cast<int64_t>(ml::LinUCBControllerBandit::NUM_ARMS) ||
+            arm != meta.get_double("routing_arm") ||
+            !read_features(meta.at("routing_features"), features, 0.0f, 1.0f)) {
+            return "No eligible routing decision for this reply.";
+        }
+    }
+    meta[key] = rating;
+    if (!refresh_learning()) return "Could not load the current learning state.";
+    const auto previous = capture_learning();
+    const bool helpful = rating == "good";
+    if (source) {
+        const auto rf = knowledge::RerankFeatures::from_array(ref);
+        bg_ml_.rate_reference(static_cast<int>(source_kind), rf, helpful);
+    } else {
+        engine_.dynamic_ml().bandit().update(static_cast<int>(arm), features, helpful ? 1.0f : -1.0f);
+    }
+    if (!save_learning(&turn, json::dump(meta))) {
+        (void)restore_learning(previous);
+        return "Could not record feedback. Check the latest reply with /feedback.";
+    }
+    if (source) return "Reference rated " + rating + ": " + title + ".";
+    return "Reply rated " + rating + ". Future routing will use this feedback.";
 }
 
 std::string YaverApp::cmd_ml(std::string_view arg) {
@@ -1934,6 +2114,10 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         return reply;
     }
 
+    if (engine_.is_ready() && !refresh_learning()) {
+        tui_.add_message({tui::MessageRole::SYSTEM, "Jarvis Memory",
+                          "Could not refresh learning. Using the last loaded settings.", {}, false, now_hhmm()});
+    }
     const auto bg_snap = bg_ml_.snapshot();
     const auto initial_route = knowledge::QueryIntentRouter::route(
         active_user_text,
@@ -1958,26 +2142,14 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         amsg.timestamp = now_hhmm();
         tui_.add_message(std::move(amsg));
 
-        bool popup_used = false;
         if (initial_route.wants_popup_tool) {
-            const size_t before_cnt = popups_.open_count();
             maybe_open_assisted_popup(active_user_text, info, initial_route.wants_file_save);
-            popup_used = (popups_.open_count() > before_cnt);
         }
 
         if (memory_) {
             memory_->record_turn_and_persist("assistant", info, "", "{\"no_weights\":true}");
             memory_->checkpoint();
         }
-
-        knowledge::BgMlObservation obs;
-        obs.query = active_user_text;
-        obs.reward = popup_used ? 0.80f : 0.50f;
-        obs.latency_ms = std::chrono::duration<float, std::milli>(
-                             std::chrono::steady_clock::now() - t_turn_start).count();
-        obs.top_source = initial_route.preferred_source;
-        obs.popup_used = popup_used;
-        bg_ml_.notify_observation(std::move(obs));
 
         refresh_telemetry(tui::MascotState::IDLE, "NO WEIGHTS");
         if (interactive_.load(std::memory_order_acquire)) tui_.wake();
@@ -2001,7 +2173,8 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         context += kb_.build_context_injection(active_user_text, complex ? 1000 : 550,
                                                complex ? 3 : 2, &references);
     }
-    std::string hop_prompt = cold ? "<|im_start|>system\n" + build_system_prompt() + "<|im_end|>\n" : "\n";
+    std::string hop_prompt = cold ? "<|im_start|>system\n" + build_system_prompt() + "<|im_end|>\n"
+                                  : (engine_.needs_turn_delimiter() ? "<|im_end|>\n" : "\n");
     hop_prompt += "<|im_start|>user\n";
     if (cold || initial_route.lora_boost[0] > 0) {
         hop_prompt += "[Network: " + connectivity_.status_label() + "]\n";
@@ -2012,25 +2185,28 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
     std::string combined_output;
     std::string final_text;
     json::Value tool_log = json::Value::make_array();
-    bool had_tool_call = false;
-    bool all_tools_ok = true;
+    ToolOutcome turn_outcome;
     bool saw_delete_block = false;
     bool aborted = false;
     bool popup_opened_this_turn = false;
     bool had_followup_merge = false;
     bool any_fs_mutated = false;
-    int last_bandit_arm = 0;
+    auto active_route = initial_route;
+    struct Decision {
+        int arm;
+        std::array<float, NeuralEngines::NUM_FEATURES> features;
+        float reward;
+    };
+    std::vector<Decision> decisions;
+    bool reply_ratable = false;
     int last_loop_depth = 1;
     float last_entropy = 0.0f;
-    std::array<float, NeuralEngines::NUM_FEATURES> last_feats{};
-    bool have_bandit_ctx = false;
 
     const auto turn_count = memory_ ? static_cast<int>(memory_->lifetime_turns()) : 0;
     int max_hops = kMaxToolHops;
 
     for (int hop = 0; hop < max_hops; ++hop) {
-        if (g_stop_signal || quit_requested_.load(std::memory_order_acquire) ||
-            interrupted_.load(std::memory_order_acquire)) {
+        if (cancelled()) {
             aborted = true;
             break;
         }
@@ -2051,21 +2227,16 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             (forced == 2) ? tui::MascotState::LOOPING_L2 : tui::MascotState::THINKING;
         refresh_telemetry(start_mascot, hop == 0 ? "THINKING" : "REASONING");
 
-        TelemetryContext tctx;
-        tctx.prompt_text = active_user_text;
-        tctx.is_online = connectivity_.is_online();
-        tctx.last_tool_ok = last_tool_ok_;
-        tctx.error_streak = error_streak_;
-        tctx.context_pressure = (engine_.kv_ring().total_slot_capacity() > 0)
-                                    ? (static_cast<float>(engine_.kv_ring().active_len(0, 0)) /
-                                       static_cast<float>(engine_.kv_ring().total_slot_capacity()))
-                                    : 0.0f;
-        tctx.avg_token_entropy = engine_.telemetry().avg_token_entropy;
-        tctx.turn_count = turn_count;
-        last_feats = NeuralEngines::build_features(tctx);
-        have_bandit_ctx = true;
-
         GenerateRequest req;
+        const auto adaptive = bg_ml_.snapshot();
+        for (size_t i = 0; i < req.lora_bias.size(); ++i) {
+            req.lora_bias[i] = 0.12f * active_route.lora_boost[i] +
+                               (adaptive ? 0.15f * adaptive->lora_priors[i] : 0.0f);
+        }
+        if (adaptive) {
+            req.temperature_bias = adaptive->recommended_temp_delta;
+            req.loop_bias = adaptive->recommended_loop_bias;
+        }
         req.prompt_text = hop_prompt;
         req.user_text = active_user_text;
         req.is_online = connectivity_.is_online();
@@ -2075,18 +2246,12 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         req.now_unix_sec = now_unix_sec();
         req.sampling.force_loop_depth = forced;
         req.should_abort = [this]() {
-            return g_stop_signal != 0 ||
-                   quit_requested_.load(std::memory_order_acquire) ||
-                   interrupted_.load(std::memory_order_acquire) ||
-                   has_live_followup_.load(std::memory_order_acquire);
+            return cancelled() || has_live_followup_.load(std::memory_order_acquire);
         };
 
         auto last_tel_refresh = std::chrono::steady_clock::now();
         req.on_token = [this, &last_tel_refresh](std::string_view utf8_chunk, int32_t /*token_id*/) -> bool {
-            if (g_stop_signal != 0 ||
-                quit_requested_.load(std::memory_order_acquire) ||
-                interrupted_.load(std::memory_order_acquire) ||
-                has_live_followup_.load(std::memory_order_acquire)) {
+            if (cancelled() || has_live_followup_.load(std::memory_order_acquire)) {
                 return false;
             }
             if (!utf8_chunk.empty()) {
@@ -2118,7 +2283,6 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         const GenerateResult gr = engine_.generate(req);
         capture_engine_telemetry();
 
-        last_bandit_arm = gr.telemetry.ml_out.selected_arm;
         last_loop_depth = std::max(1, gr.telemetry.active_loop_depth);
         last_entropy = gr.telemetry.avg_token_entropy;
 
@@ -2154,6 +2318,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
                 merged_fu,
                 kb_.is_loaded() ? &kb_.semantic_encoder() : nullptr,
                 cur_bg ? &cur_bg->source_priors : nullptr);
+            active_route = fu_route;
             const uint64_t latest_popup = popups_.latest_open_id();
             if (latest_popup != 0 && fu_route.is_followup_tweak) {
                 const std::string js = knowledge::PopupTemplateEngine::build_eval_js_patch(merged_fu);
@@ -2209,7 +2374,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             return true;
         };
 
-        if (has_live_followup_.load(std::memory_order_acquire)) {
+        if (!cancelled() && has_live_followup_.load(std::memory_order_acquire)) {
             std::string steer_prompt;
             if (handle_live_merge_pivot(steer_prompt, gr.text, gr.stopped_on_eos, true)) {
                 hop_prompt = std::move(steer_prompt);
@@ -2219,7 +2384,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         }
 
         tts_.flush();
-        aborted = aborted || gr.aborted;
+        aborted = aborted || gr.aborted || cancelled();
 
         const tui::MascotState post_mascot =
             (last_loop_depth >= 2) ? tui::MascotState::LOOPING_L2 : tui::MascotState::IDLE;
@@ -2234,13 +2399,29 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         // Parse and execute any <tool_call>...</tool_call> requests
         std::vector<std::string> parse_errs;
         const auto calls = tools::ToolRuntime::parse_tool_calls(gr.text, &parse_errs);
-        if (calls.empty()) break;
-
-        had_tool_call = true;
+        const bool routed = gr.telemetry.ml_out.plugin_ran[4] && !gr.generated_tokens.empty();
+        if (routed) {
+            decisions.push_back({gr.telemetry.ml_out.selected_arm, gr.telemetry.routing_features, 0.0f});
+        }
+        if (!parse_errs.empty()) {
+            if (routed) decisions.back().reward = -0.5f;
+            turn_outcome.failed = true;
+            const std::string message = "Incomplete tool request. No tools ran for this step.";
+            tui_.add_message({tui::MessageRole::SYSTEM, "Tools", message, {}, false, now_hhmm()});
+            final_text += "\n" + message;
+            combined_output += "\n" + message;
+            break;
+        }
+        if (calls.empty()) {
+            reply_ratable = routed && !trim(hop_text).empty();
+            break;
+        }
+        ToolOutcome step_outcome;
         std::ostringstream resp_prompt;
         resp_prompt << (gr.stopped_on_eos ? "\n<|im_start|>tool\n" : "<|im_end|>\n<|im_start|>tool\n");
 
         for (const auto& tc : calls) {
+            if (cancelled() || has_live_followup_.load(std::memory_order_acquire)) break;
             tui::ChatMessage cmsg;
             cmsg.role = tui::MessageRole::TOOL_CALL;
             cmsg.title = "Tool Call · " + tc.name;
@@ -2251,11 +2432,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             refresh_telemetry(tui::MascotState::TOOL_EXEC, "TOOL: " + tc.name);
 
             const tools::ToolResult tr = tools_->execute(tc);
-            last_tool_ok_ = tr.ok;
-            error_streak_ = tr.ok ? 0 : (error_streak_ + 1);
-            if (!tr.ok && !tr.blocked_delete) {
-                all_tools_ok = false;
-            }
+            step_outcome.record(tr, last_tool_ok_, error_streak_);
             if (tc.name == "popup_open" && tr.ok) {
                 popup_opened_this_turn = true;
             }
@@ -2293,6 +2470,12 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             resp_prompt << "<tool_response>" << chat_content(tr.to_json_string()) << "</tool_response>\n";
         }
 
+        if (cancelled()) {
+            aborted = true;
+            break;
+        }
+        turn_outcome.merge(step_outcome);
+        if (routed) decisions.back().reward = step_outcome.reward();
         if (has_live_followup_.load(std::memory_order_acquire)) {
             std::string steer_tail;
             if (handle_live_merge_pivot(steer_tail, "", true, false)) {
@@ -2307,6 +2490,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         hop_prompt = resp_prompt.str();
     }
 
+    aborted = aborted || cancelled();
     if (!aborted) pending_personal_queries_.clear();
     if (any_fs_mutated) {
         refresh_sandbox_counts_cache();
@@ -2327,31 +2511,26 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         }
     }
 
-    // Post-turn hook: feed verified outcome reward into LinUCB bandit & persist atomically
-    float reward = 0.50f;
-    if (!aborted && !combined_output.empty()) reward += 0.25f;
-    if (had_tool_call) reward += all_tools_ok ? 0.20f : -0.25f;
-    if (saw_delete_block) reward += 0.10f; // Delete-shield working as intended
-    reward = std::clamp(reward, -1.0f, 1.0f);
-
-    if (have_bandit_ctx) {
-        engine_.dynamic_ml().bandit().update(last_bandit_arm, last_feats, reward);
-        save_bandit_state();
+    // Neutral exposures reduce uncertainty without assuming a correct answer.
+    // Keep each tool outcome tied to the exact decision that requested it.
+    bool saved_learning = true;
+    if (!aborted && !refresh_learning()) saved_learning = false;
+    if (!aborted && saved_learning) {
+        for (const auto& decision : decisions) {
+            engine_.dynamic_ml().bandit().update(decision.arm, decision.features, decision.reward);
+        }
+        knowledge::BgMlObservation obs;
+        obs.reward = 0.5f + 0.5f * turn_outcome.reward();
+        obs.latency_ms = std::chrono::duration<float, std::milli>(
+                             std::chrono::steady_clock::now() - t_turn_start).count();
+        obs.token_entropy = last_entropy;
+        obs.active_loop_depth = last_loop_depth;
+        obs.tool_ok = !turn_outcome.failed;
+        obs.popup_used = popup_opened_this_turn;
+        obs.had_followup = had_followup_merge;
+        bg_ml_.observe_turn(obs);
+        saved_learning = save_learning();
     }
-
-    // Feed observation into BackgroundMLSupervisor
-    knowledge::BgMlObservation obs;
-    obs.query = active_user_text;
-    obs.reward = std::clamp((reward + 1.0f) * 0.5f, 0.0f, 1.0f);
-    obs.latency_ms = std::chrono::duration<float, std::milli>(
-                         std::chrono::steady_clock::now() - t_turn_start).count();
-    obs.token_entropy = last_entropy;
-    obs.active_loop_depth = last_loop_depth;
-    obs.top_source = final_route.preferred_source;
-    obs.tool_ok = all_tools_ok;
-    obs.popup_used = popup_opened_this_turn;
-    obs.had_followup = had_followup_merge;
-    bg_ml_.notify_observation(std::move(obs));
 
     if (memory_) {
         json::Value meta = json::Value::make_object();
@@ -2360,8 +2539,26 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         meta["aborted"] = aborted;
         meta["had_followup_merge"] = had_followup_merge;
         meta["popup_used"] = popup_opened_this_turn;
+        if (!aborted && reply_ratable) {
+            meta["routing_arm"] = decisions.back().arm;
+            meta["routing_features"] = feature_array(decisions.back().features);
+        }
+        if (!aborted && !references.empty() && !trim(final_text).empty()) {
+            const auto& hit = references.front();
+            meta["reference_id"] = hit.id;
+            meta["reference_title"] = hit.title;
+            meta["reference_kind"] = static_cast<int>(hit.source);
+            meta["reference_features"] = feature_array(hit.rerank_features.to_array());
+        }
         const std::string tool_json = tool_log.as_array().empty() ? "" : json::dump(tool_log);
-        memory_->record_turn_and_persist("assistant", combined_output, tool_json, json::dump(meta));
+        const bool saved_reply = memory_->record_turn_and_persist(
+            "assistant", combined_output, tool_json, json::dump(meta)) > 0;
+        if (!saved_reply || !saved_learning) {
+            const std::string warning = !saved_reply ? "Could not save this reply."
+                : "Could not save the latest learning state.";
+            tui_.add_message({tui::MessageRole::SYSTEM, "Jarvis Memory", warning, {}, false, now_hhmm()});
+            final_text = (final_text.empty() ? combined_output : final_text) + "\n" + warning;
+        }
         memory_->set_kv_cursor(engine_.kv_ring().total_pushed(0, 0));
         memory_->checkpoint();
     }

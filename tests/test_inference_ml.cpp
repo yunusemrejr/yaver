@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <barrier>
 #include <chrono>
 #include <thread>
 #include <cmath>
@@ -392,6 +393,25 @@ void test_pool_completion() {
         CHECK(std::all_of(counts.begin(), counts.end(), [](const auto& c) { return c == 1; }),
               "Dynamic projection lost or repeated rows");
     }
+    // Alternate very short jobs with different stack contexts while workers
+    // wake, claim new slices or lose a claim to the caller.
+    std::array<std::atomic<int>, 31> totals{};
+    for (int iteration = 0; iteration < 2048; ++iteration) {
+        const int size = 2 + iteration % 30;
+        const int value = iteration + 1;
+        auto add = [&](int begin, int end) {
+            for (int i = begin; i < end; ++i) totals.at(i).fetch_add(value);
+        };
+        pool.parallel_for(size, 2 + iteration % 3, add);
+    }
+    for (int i = 0; i < 31; ++i) {
+        int expected = 0;
+        for (int iteration = 0; iteration < 2048; ++iteration) {
+            if (i < 2 + iteration % 30) expected += iteration + 1;
+        }
+        CHECK(totals[i] == expected, "Late wakeup duplicated or lost a range");
+    }
+
     std::array<int, 37> rows{};
     // Switch slice counts, including parked workers and nested inline dispatch.
     for (int trial = 1; trial <= 48; ++trial) {
@@ -403,6 +423,28 @@ void test_pool_completion() {
         });
         CHECK(std::all_of(rows.begin(), rows.end(), [trial](int n) { return n == trial; }),
               "Worker completion returned with missing or duplicated rows");
+    }
+
+    {
+        ComputePool shared;
+        std::barrier ready(2);
+        std::array<std::array<int, 65>, 2> sets{};
+        auto submit = [&](int id) {
+            for (int repeat = 0; repeat < 64; ++repeat) {
+                ready.arrive_and_wait();
+                shared.parallel_for(65, 3, [&](int lo, int hi) {
+                    for (int row = lo; row < hi; ++row) sets[id][row] += id + 1;
+                });
+            }
+        };
+        std::thread other(submit, 1);
+        submit(0);
+        other.join();
+        for (int id = 0; id < 2; ++id) {
+            CHECK(std::all_of(sets[id].begin(), sets[id].end(),
+                              [id](int value) { return value == 64 * (id + 1); }),
+                  "Contending submitters must never share a dispatch context");
+        }
     }
 }
 
@@ -856,6 +898,29 @@ void test_engine_kv_lora_ml() {
     dml.ridge().update(mlin, 1);
     CHECK(dml.ridge().update_count() == 1, "Ridge update count mismatch");
 
+    {
+        ml::ChaosAnomalyDetector detector;
+        ml::DynamicMLInput ordinary;
+        TelemetryContext turkish;
+        turkish.prompt_text = "çalışıyor musun";
+        ordinary.features = NeuralEngines::build_features(turkish);
+        CHECK(ordinary.features[6] > 0.5f, "Expected a non-ASCII prompt");
+        ml::DynamicMLOutput output;
+        detector.evaluate(ordinary, output);
+        CHECK(output.chaos_score == 0.0f, "Turkish characters must not count as punctuation bursts");
+        turkish.error_streak = 5;
+        turkish.prompt_text = "what happened??";
+        ordinary.features = NeuralEngines::build_features(turkish);
+        detector.evaluate(ordinary, output);
+        CHECK(output.chaos_score > 0.2f, "Error streak and punctuation must reach the detector");
+        auto bad = feats;
+        bad[12] = std::numeric_limits<float>::quiet_NaN();
+        const auto updates = dml.bandit().total_updates();
+        dml.bandit().update(2, bad, 1.0f);
+        dml.bandit().update(2, feats, bad[12]);
+        CHECK(dml.bandit().total_updates() == updates, "Nonfinite feedback must leave controller intact");
+    }
+
     // LinUCB reward learning & binary persistence
     for (int i = 0; i < 12; ++i) dml.bandit().update(3, feats, 1.0f);
     for (int i = 0; i < 12; ++i) dml.bandit().update(0, feats, -1.0f);
@@ -883,9 +948,47 @@ void test_engine_kv_lora_ml() {
     CHECK(engine.kv_ring().next_logical_pos() == before_generation + gres.telemetry.prefill_tokens +
           static_cast<int64_t>(gres.generated_tokens.size()) + gres.stopped_on_eos,
           "Last emitted token missing from continuous context");
+    CHECK(engine.needs_turn_delimiter() == !gres.stopped_on_eos,
+          "A capped answer must close the assistant role before the next user prompt");
     CHECK(gres.telemetry.tokens_generated <= 6, "Generated more than max_new_tokens");
     CHECK(callbacks == gres.generated_tokens.size() || callbacks == gres.generated_tokens.size() + 1,
           "Streaming callback count mismatch");
+
+    {
+        engine.reset_context();
+        dml.set_enabled(4, false);
+        engine.loras().set_override("tools", 0.21f);
+        GenerateRequest biased;
+        biased.prompt_tokens = {3, 5, 7};
+        biased.user_text = "verify";
+        biased.sampling.max_new_tokens = 1;
+        biased.sampling.temperature = 0.0f;
+        biased.temperature_bias = 0.9f;
+        biased.sampling.force_loop_depth = 1;
+        biased.loop_bias = 1.0f;
+        biased.lora_bias = {1.0f, -1.0f, 0.0f, std::numeric_limits<float>::quiet_NaN()};
+        const auto result = engine.generate(biased);
+        const auto& t = result.telemetry;
+        CHECK(t.routing_features[14] > 0 && !t.ml_out.plugin_ran[4],
+              "Feedback must see post-prefill pressure and actual plugin gate");
+        CHECK(t.active_loop_depth == 1 && t.effective_temperature == 0.0f,
+              "Adaptation must preserve manual depth and greedy decoding");
+        const auto& mix = t.lora_mix;
+        const auto tools = std::find_if(mix.begin(), mix.end(), [](const auto& m) { return m.name == "tools"; });
+        CHECK(tools != mix.end() && tools->overridden && std::fabs(tools->weight - 0.21f) < 1e-5f &&
+              tools->auto_weight > t.router_out.lora_weights[0], "Learned mix must respect manual weights");
+        engine.loras().clear_all_overrides();
+        biased.sampling.temperature = 0.7f;
+        biased.sampling.force_loop_depth = 0;
+        biased.loop_bias = -1.0f;
+        const auto colder = engine.generate(biased).telemetry;
+        CHECK(std::fabs(colder.effective_temperature - 0.82f - colder.telemetry_out.delta_temp) < 1e-5f,
+              "Supervisor temperature bias must saturate at 0.12");
+        CHECK(colder.active_loop_depth == (colder.loop_out.loop_prob - 0.12f >= 0.5f ||
+                                          colder.ml_out.escalate_loop ? 2 : 1),
+              "Bounded automatic loop adaptation");
+        dml.set_enabled(4, true);
+    }
 
     // 9. Zen 3 Optimization Parity: Batched Prefill == Sequential forward_token (T=2 + LoRA + F16 KV)
     {

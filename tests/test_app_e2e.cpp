@@ -1,4 +1,5 @@
 #include "app/yaver_app.hpp"
+#include "app/turn_outcome.hpp"
 #include "model/quant_avx2.hpp"
 #include "model/yvr_format.hpp"
 
@@ -13,6 +14,7 @@
 #include <iostream>
 #include <random>
 #include <sstream>
+#include <sqlite3.h>
 #include <string>
 #include <vector>
 
@@ -512,6 +514,33 @@ void test_personal_recall(const std::string& data_dir) {
           "Direct lookup must not invent model feedback");
 }
 
+void test_tool_outcome() {
+    app::ToolOutcome step;
+    tools::ToolResult denial;
+    denial.denied = true;
+    bool ok = true;
+    int streak = 0;
+    step.record(denial, ok, streak);
+    CHECK(ok && streak == 0 && step.reward() == 0.0f, "A refusal must not count as an error");
+    tools::ToolResult failed;
+    failed.ok = false;
+    step.record(failed, ok, streak);
+    step.record(denial, ok, streak);
+    CHECK(!ok && streak == 1 && step.reward() < 0, "A refusal cannot hide an earlier tool error");
+    app::ToolOutcome turn;
+    turn.merge(step);
+    app::ToolOutcome success;
+    tools::ToolResult result;
+    result.ok = true;
+    success.record(result, ok, streak);
+    turn.merge(success);
+    CHECK(ok && streak == 0 && success.reward() > 0 && turn.reward() < 0, "Separate step and turn credit");
+    app::ToolOutcome blocked;
+    denial.blocked_delete = true;
+    blocked.record(denial, ok, streak);
+    CHECK(blocked.reward() < 0, "Never reward a blocked deletion");
+}
+
 void test_synthetic_model_prompt_e2e(const std::string& tmp_root) {
     const fs::path model_dir = fs::path(tmp_root) / "models";
     const fs::path loras_dir = model_dir / "loras";
@@ -543,6 +572,26 @@ void test_synthetic_model_prompt_e2e(const std::string& tmp_root) {
     CHECK(app.memory()->lifetime_turns() >= 2, "--prompt mode must persist user+assistant turns");
     CHECK(app.engine().dynamic_ml().bandit().total_updates() >= 1,
           "--prompt mode post-turn hook must update LinUCB bandit");
+    const auto before = app.engine().dynamic_ml().bandit().total_updates();
+    app::YaverApp older(opts);
+    CHECK(older.init(&err), "Concurrent older client init");
+    {
+        app::YaverApp resumed(opts);
+        CHECK(resumed.init(&err), "Feedback restart init");
+        CHECK(resumed.process_input("/feedback good").find("Reply rated good") != std::string::npos &&
+              resumed.engine().dynamic_ml().bandit().total_updates() == before + 1,
+              "Feedback across restarts must use the last durable reply");
+        resumed.shutdown();
+    }
+    older.shutdown();
+    {
+        app::YaverApp resumed(opts);
+        CHECK(resumed.init(&err), "Duplicate feedback restart init");
+        CHECK(resumed.process_input("/feedback bad").find("already rated") != std::string::npos &&
+              resumed.engine().dynamic_ml().bandit().total_updates() == before + 1,
+              "Duplicate rating must remain blocked after another restart");
+        resumed.shutdown();
+    }
     (void)out;
 }
 
@@ -607,6 +656,20 @@ void test_live_followup_kb_popup_and_cpu_modes(const std::string& tmp_root) {
     CHECK(tpl_out.find("capital") != std::string::npos || tpl_out.find("template") != std::string::npos,
           "/popup templates must list curated templates");
 
+    auto& bandit = app.engine().dynamic_ml().bandit();
+    const auto before_cancel = bandit.total_updates();
+    const auto obs_before = app.bg_ml().snapshot()->observations;
+    app.submit_live_followup("stop");
+    (void)app.process_input("This generation will be cancelled");
+    CHECK(bandit.total_updates() == before_cancel && app.bg_ml().snapshot()->observations == obs_before,
+          "Cancelled prefill must not update either learner");
+    CHECK(app.process_input("/feedback good").find("No eligible") != std::string::npos,
+          "An aborted turn cannot receive credit");
+    app.process_input("/ml disable 4");
+    (void)app.process_input("Hello");
+    CHECK(bandit.total_updates() == before_cancel, "Disabled bandit cannot learn a default arm");
+    app.process_input("/ml enable 4");
+
     // Test ephemeral popup auto-assist via natural prompt (zero standalone files on disk, retained in memory)
     (void)app.process_input("write and open a small quick tool for highlighting capital letters in a text");
     CHECK(!pop_events.empty() && pop_events.front().type == popup::FrameType::LOAD_HTML,
@@ -618,6 +681,63 @@ void test_live_followup_kb_popup_and_cpu_modes(const std::string& tmp_root) {
         if (ent.is_regular_file() && ent.path().extension() == ".html") disk_html_leak = true;
     }
     CHECK(!disk_html_leak, "ephemeral popup must leave zero standalone .html files in workspace");
+
+    const auto current = app.memory()->get_recent_turns(1).front();
+    json::Value receipt;
+    CHECK(json::parse(current.metadata, receipt, nullptr) &&
+          receipt.at("routing_features").as_array().size() == NeuralEngines::NUM_FEATURES,
+          "Persist exact routing features for the last model reply");
+    const auto telemetry = app.engine().telemetry();
+    if (receipt.at("routing_features").as_array().size() == NeuralEngines::NUM_FEATURES) {
+        for (size_t i = 0; i < telemetry.routing_features.size(); ++i) {
+            CHECK(std::fabs(receipt.at("routing_features")[i].as_number() - telemetry.routing_features[i]) < 1e-5,
+                  "Stored context differs from actual routing features");
+        }
+    }
+    const auto count = bandit.total_updates();
+    const auto snap = app.bg_ml().snapshot();
+    CHECK(app.process_input("/feedback").find("First reference") != std::string::npos,
+          "Identify the exact reference before rating it");
+    CHECK(app.process_input("/feedback good extra").find("Rate the last") != std::string::npos &&
+          bandit.total_updates() == count, "Invalid feedback must have no effect");
+    CHECK(app.process_input("/feedback bad").find("Reply rated bad") != std::string::npos &&
+          bandit.total_updates() == count + 1, "One explicit negative reward");
+    CHECK(app.process_input("/feedback good").find("already rated") != std::string::npos &&
+          bandit.total_updates() == count + 1, "Duplicate feedback must be ignored");
+    memory::LearningState after_rating;
+    CHECK(app.memory()->load_learning_state(after_rating) && after_rating.revision > 0, "Durable learner");
+    CHECK(!app.memory()->save_learning_state(after_rating, &current, "{}"), "Reject stale feedback receipts");
+    const auto updated = app.memory()->get_recent_turns(1).front();
+    --after_rating.revision;
+    CHECK(!app.memory()->save_learning_state(after_rating, &updated, "{}") &&
+          app.memory()->get_recent_turns(1).front().metadata == updated.metadata,
+          "Stale learner cannot overwrite newer weights or consume a rating");
+    CHECK(app.bg_ml().snapshot()->source_priors == snap->source_priors, "Answer rating leaves retrieval alone");
+    // Force a database failure after the metadata update, before the model commit.
+    sqlite3* db = nullptr;
+    const auto database = (data_dir / "mind.db").string();
+    CHECK(sqlite3_open(database.c_str(), &db) == SQLITE_OK, "Open feedback fixture");
+    CHECK(sqlite3_exec(db, "CREATE TRIGGER fail_rating BEFORE UPDATE ON learning_state "
+        "BEGIN SELECT RAISE(ABORT,'fixture'); END", nullptr, nullptr, nullptr) == SQLITE_OK,
+        "Install transient checkpoint failure");
+    const auto replay_size = app.bg_ml().to_json().at("replay").as_array().size();
+    CHECK(app.process_input("/feedback source good").find("Could not record") != std::string::npos,
+          "A rejected checkpoint surfaces the error");
+    CHECK(app.bg_ml().snapshot()->source_priors == snap->source_priors &&
+          app.bg_ml().to_json().at("replay").as_array().size() == replay_size &&
+          app.memory()->get_recent_turns(1).front().metadata == updated.metadata,
+          "A failed rating leaves neither a receipt nor an in-memory training sample");
+    CHECK(sqlite3_exec(db, "DROP TRIGGER fail_rating", nullptr, nullptr, nullptr) == SQLITE_OK,
+          "Release the simulated write failure");
+    sqlite3_close(db);
+    CHECK(app.process_input("/feedback source good").find("Reference rated good") != std::string::npos,
+          "Rate the injected reference independently");
+    const auto rated = app.bg_ml().snapshot();
+    CHECK(rated->knowledge_weight > snap->knowledge_weight && rated->observations == snap->observations &&
+          bandit.total_updates() == count + 1, "Reference update must not fabricate a generation");
+    CHECK(app.process_input("/feedback source bad").find("already rated") != std::string::npos,
+          "No second rating for the same reference");
+    CHECK(fs::exists(app.memory()->reranker_state_path()), "Reference model saved immediately");
 
     // Test SOTA live non-blocking follow-up submission + merge (without crashing or corrupting KV!)
     app.submit_live_followup("Also highlight digits and switch to dark mode");
@@ -656,6 +776,7 @@ int main() {
     test_self_check((tmp_root / "data_self").string());
     test_continuous_persistence_and_commands((tmp_root / "data_persist").string());
     test_personal_recall((tmp_root / "personal").string());
+    test_tool_outcome();
     test_synthetic_model_prompt_e2e(tmp_root.string());
     test_live_followup_kb_popup_and_cpu_modes(tmp_root.string());
 
