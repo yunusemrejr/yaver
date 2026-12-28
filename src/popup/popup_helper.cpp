@@ -4,12 +4,15 @@
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -18,10 +21,46 @@ namespace {
 
 using namespace yaver::popup;
 
+constexpr int kResponseWriteTimeoutMs = 150;
+
+class ScopedSigpipeBlock {
+public:
+    ScopedSigpipeBlock() noexcept {
+        sigemptyset(&pipe_set_);
+        sigaddset(&pipe_set_, SIGPIPE);
+        sigset_t old_set{};
+        if (::pthread_sigmask(SIG_BLOCK, &pipe_set_, &old_set) == 0) {
+            guarded_ = true;
+            was_blocked_ = (sigismember(&old_set, SIGPIPE) == 1);
+            old_set_ = old_set;
+        }
+    }
+
+    ~ScopedSigpipeBlock() noexcept {
+        if (!guarded_) return;
+        if (!was_blocked_) {
+            struct timespec zero{0, 0};
+            while (::sigtimedwait(&pipe_set_, nullptr, &zero) > 0 || errno == EINTR) {}
+        }
+        ::pthread_sigmask(SIG_SETMASK, &old_set_, nullptr);
+    }
+
+    ScopedSigpipeBlock(const ScopedSigpipeBlock&) = delete;
+    ScopedSigpipeBlock& operator=(const ScopedSigpipeBlock&) = delete;
+
+private:
+    sigset_t pipe_set_{};
+    sigset_t old_set_{};
+    bool guarded_ = false;
+    bool was_blocked_ = false;
+};
+
 struct AppState {
     GtkWidget* window = nullptr;
     WebKitWebView* webview = nullptr;
     bool shown = false;
+    bool pending_load_ack = false;
+    bool closed_sent = false;
 
     // Incremental frame parser state (zero memmove overhead).
     uint8_t header_buf[sizeof(FrameHeader)]{};
@@ -31,6 +70,51 @@ struct AppState {
     uint32_t payload_expected = 0;
     std::string payload_buf;
 };
+
+bool write_response_frame(FrameType type, std::string_view payload) noexcept {
+    if (!is_response_frame_type(type)) return false;
+    if (payload.size() > kMaxResponsePayloadBytes) {
+        payload = payload.substr(0, kMaxResponsePayloadBytes);
+    }
+    const std::string frame = encode_frame(type, payload);
+    if (frame.empty()) return false;
+
+    ScopedSigpipeBlock sigpipe_guard;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kResponseWriteTimeoutMs);
+    size_t offset = 0;
+    while (offset < frame.size()) {
+        const ssize_t wr = ::write(STDOUT_FILENO, frame.data() + offset, frame.size() - offset);
+        if (wr > 0) {
+            offset += static_cast<size_t>(wr);
+            continue;
+        }
+        if (wr == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        struct pollfd pfd{};
+        pfd.fd = STDOUT_FILENO;
+        pfd.events = POLLOUT;
+        const int pr = ::poll(&pfd, 1, static_cast<int>(std::max<int64_t>(1, rem_ms)));
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
+            return false;
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return false;
+    }
+    return true;
+}
+
+void emit_closed_once(AppState* app, std::string_view reason = "") noexcept {
+    if (!app || app->closed_sent) return;
+    app->closed_sent = true;
+    write_response_frame(FrameType::CLOSED, reason);
+}
 
 int run_self_check() {
     auto fail = [](const char* msg) -> int {
@@ -77,6 +161,15 @@ int run_self_check() {
     if (!decode_header(reinterpret_cast<const uint8_t*>(close_frame.data()), close_frame.size(), ft, plen) ||
         ft != FrameType::CLOSE || plen != 0) {
         return fail("CLOSE frame round-trip failed");
+    }
+
+    // Bidirectional response frames (ACK, EVAL_RESULT, JS_ERROR, CLOSED).
+    for (const FrameType rt : {FrameType::ACK, FrameType::EVAL_RESULT, FrameType::JS_ERROR, FrameType::CLOSED}) {
+        const std::string rframe = encode_frame(rt, "ok");
+        if (!decode_header(reinterpret_cast<const uint8_t*>(rframe.data()), rframe.size(), ft, plen) ||
+            ft != rt || plen != 2 || !is_response_frame_type(ft) || is_request_frame_type(ft)) {
+            return fail("response frame round-trip failed");
+        }
     }
 
     // Reject malformed headers and oversized payloads.
@@ -126,7 +219,10 @@ int run_self_check() {
         return fail("sanitize_title failed");
     }
 
-    // Strict offline CSP injection checks.
+    // Strict offline CSP invariant + injection checks.
+    if (kStrictOfflineCspMeta.find("connect-src 'none'") == std::string_view::npos) {
+        return fail("kStrictOfflineCspMeta missing connect-src 'none'");
+    }
     const std::string injected_plain = inject_strict_offline_csp("<h1>Hello</h1>");
     if (injected_plain.find(kStrictOfflineCspMeta) != 0) {
         return fail("CSP not prepended to fragment");
@@ -145,6 +241,17 @@ int run_self_check() {
     const std::string injected_commented = inject_strict_offline_csp(commented);
     if (injected_commented.find(kStrictOfflineCspMeta) == std::string::npos) {
         return fail("commented or scripted fake CSP bypassed injection");
+    }
+
+    // RCDATA / template decoy CSP checks.
+    for (const char* tag_name : {"title", "textarea", "template"}) {
+        const std::string decoy =
+            std::string("<!doctype html><html><head><") + tag_name + ">" +
+            std::string(kStrictOfflineCspMeta) + "</" + tag_name + "></head></html>";
+        const std::string out = inject_strict_offline_csp(decoy);
+        if (out == decoy || out.find(kStrictOfflineCspMeta) != std::string("<!doctype html><html><head>").size()) {
+            return fail("RCDATA/template decoy bypassed strict offline CSP injection");
+        }
     }
 
     const std::string weak_csp =
@@ -213,11 +320,70 @@ gboolean on_decide_policy(WebKitWebView* /*webview*/,
     }
 }
 
-void on_window_destroy(GtkWidget* /*widget*/, gpointer /*user_data*/) {
+void on_load_changed(WebKitWebView* /*webview*/, WebKitLoadEvent load_event, gpointer user_data) {
+    auto* app = static_cast<AppState*>(user_data);
+    if (load_event == WEBKIT_LOAD_FINISHED && app->pending_load_ack) {
+        app->pending_load_ack = false;
+        write_response_frame(FrameType::ACK, "loaded");
+    }
+}
+
+gboolean on_load_failed(WebKitWebView* /*webview*/,
+                        WebKitLoadEvent /*load_event*/,
+                        const gchar* /*failing_uri*/,
+                        GError* error,
+                        gpointer user_data) {
+    auto* app = static_cast<AppState*>(user_data);
+    if (error && g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED)) {
+        return FALSE;
+    }
+    if (app->pending_load_ack) {
+        app->pending_load_ack = false;
+        const char* msg = (error && error->message) ? error->message : "load failed";
+        write_response_frame(FrameType::JS_ERROR, msg);
+    }
+    return FALSE;
+}
+
+void on_eval_js_finished(GObject* source_object, GAsyncResult* res, gpointer /*user_data*/) {
+    GError* gerr = nullptr;
+    JSCValue* val = webkit_web_view_evaluate_javascript_finish(
+        WEBKIT_WEB_VIEW(source_object), res, &gerr);
+    if (gerr) {
+        const char* msg = gerr->message ? gerr->message : "JavaScript evaluation error";
+        write_response_frame(FrameType::JS_ERROR, msg);
+        g_error_free(gerr);
+        return;
+    }
+    if (val) {
+        if (jsc_value_is_string(val) || jsc_value_is_number(val) || jsc_value_is_boolean(val)) {
+            gchar* s = jsc_value_to_string(val);
+            if (s) {
+                write_response_frame(FrameType::EVAL_RESULT, s);
+                g_free(s);
+            }
+        } else if (jsc_value_is_object(val) || jsc_value_is_array(val)) {
+            gchar* s = jsc_value_to_json(val, 0);
+            if (s) {
+                write_response_frame(FrameType::EVAL_RESULT, s);
+                g_free(s);
+            }
+        } else {
+            write_response_frame(FrameType::EVAL_RESULT, "");
+        }
+        g_object_unref(val);
+    }
+}
+
+void on_window_destroy(GtkWidget* /*widget*/, gpointer user_data) {
+    auto* app = static_cast<AppState*>(user_data);
+    emit_closed_once(app, "window");
     gtk_main_quit();
 }
 
-gboolean on_unix_signal(gpointer /*user_data*/) {
+gboolean on_unix_signal(gpointer user_data) {
+    auto* app = static_cast<AppState*>(user_data);
+    emit_closed_once(app, "signal");
     gtk_main_quit();
     return G_SOURCE_REMOVE;
 }
@@ -242,13 +408,18 @@ bool dispatch_frame(AppState* app) {
             gtk_window_set_title(GTK_WINDOW(app->window), valid_title);
             g_free(valid_title);
 
+            if (!app->shown) {
+                gtk_window_set_default_size(GTK_WINDOW(app->window), w, h);
+            }
             gtk_window_resize(GTK_WINDOW(app->window), w, h);
+            app->pending_load_ack = true;
             const std::string csp_html = inject_strict_offline_csp(html);
             webkit_web_view_load_html(app->webview, csp_html.c_str(), "about:blank");
             if (!app->shown) {
                 gtk_widget_show_all(app->window);
                 app->shown = true;
             }
+            gtk_window_present(GTK_WINDOW(app->window));
             return true;
         }
         case FrameType::EVAL_JS: {
@@ -260,15 +431,19 @@ bool dispatch_frame(AppState* app) {
                     nullptr,
                     nullptr,
                     nullptr,
-                    nullptr,
+                    on_eval_js_finished,
                     nullptr);
+            } else {
+                write_response_frame(FrameType::EVAL_RESULT, "");
             }
             return true;
         }
         case FrameType::CLOSE:
+            emit_closed_once(app, "close");
+            return false;
+        default:
             return false;
     }
-    return false;
 }
 
 gboolean on_stdin_ready(GIOChannel* /*source*/, GIOCondition condition, gpointer user_data) {
@@ -283,7 +458,9 @@ gboolean on_stdin_ready(GIOChannel* /*source*/, GIOCondition condition, gpointer
                 if (app->header_got == sizeof(FrameHeader)) {
                     FrameType ft = FrameType::CLOSE;
                     uint32_t plen = 0;
-                    if (!decode_header(app->header_buf, sizeof(FrameHeader), ft, plen)) {
+                    if (!decode_header(app->header_buf, sizeof(FrameHeader), ft, plen) ||
+                        !is_request_frame_type(ft)) {
+                        emit_closed_once(app, "protocol");
                         gtk_main_quit();
                         return G_SOURCE_REMOVE;
                     }
@@ -304,11 +481,13 @@ gboolean on_stdin_ready(GIOChannel* /*source*/, GIOCondition condition, gpointer
                 continue;
             }
             if (n == 0) {
+                emit_closed_once(app, "eof");
                 gtk_main_quit();
                 return G_SOURCE_REMOVE;
             }
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            emit_closed_once(app, "ioerr");
             gtk_main_quit();
             return G_SOURCE_REMOVE;
         }
@@ -336,16 +515,19 @@ gboolean on_stdin_ready(GIOChannel* /*source*/, GIOCondition condition, gpointer
             continue;
         }
         if (n == 0) {
+            emit_closed_once(app, "eof");
             gtk_main_quit();
             return G_SOURCE_REMOVE;
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        emit_closed_once(app, "ioerr");
         gtk_main_quit();
         return G_SOURCE_REMOVE;
     }
 
     if ((condition & (G_IO_HUP | G_IO_ERR)) != 0) {
+        emit_closed_once(app, "hup");
         gtk_main_quit();
         return G_SOURCE_REMOVE;
     }
@@ -355,23 +537,33 @@ gboolean on_stdin_ready(GIOChannel* /*source*/, GIOCondition condition, gpointer
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::strcmp(argv[1], "--self-check") == 0) {
-        return run_self_check();
+    bool warm_mode = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--self-check") == 0 && argc == 2) {
+            return run_self_check();
+        }
+        if (std::strcmp(argv[i], "--warm") == 0) {
+            warm_mode = true;
+        }
     }
 
     std::signal(SIGPIPE, SIG_IGN);
     gtk_init(&argc, &argv);
 
-    const int flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
-    if (flags >= 0) {
-        ::fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+    const int in_flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (in_flags >= 0) {
+        ::fcntl(STDIN_FILENO, F_SETFL, in_flags | O_NONBLOCK);
+    }
+    const int out_flags = ::fcntl(STDOUT_FILENO, F_GETFL, 0);
+    if (out_flags >= 0) {
+        ::fcntl(STDOUT_FILENO, F_SETFL, out_flags | O_NONBLOCK);
     }
 
     AppState app;
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "YAVER Temporary Popup");
     gtk_window_set_default_size(GTK_WINDOW(app.window), 920, 640);
-    g_signal_connect(app.window, "destroy", G_CALLBACK(on_window_destroy), nullptr);
+    g_signal_connect(app.window, "destroy", G_CALLBACK(on_window_destroy), &app);
 
     // Strictly ephemeral context: zero disk cache, cookies, IndexedDB, localStorage, or favicons.
     WebKitWebContext* context = webkit_web_context_new_ephemeral();
@@ -393,7 +585,16 @@ int main(int argc, char** argv) {
     g_object_unref(settings);
 
     g_signal_connect(app.webview, "decide-policy", G_CALLBACK(on_decide_policy), nullptr);
+    g_signal_connect(app.webview, "load-changed", G_CALLBACK(on_load_changed), &app);
+    g_signal_connect(app.webview, "load-failed", G_CALLBACK(on_load_failed), &app);
     gtk_container_add(GTK_CONTAINER(app.window), webview_widget);
+
+    // In --warm mode, keep the window hidden and pre-spawn the ephemeral WebProcess on an
+    // empty CSP-locked about:blank document so the first LOAD_HTML displays near-instantly.
+    if (warm_mode) {
+        const std::string warm_html = inject_strict_offline_csp("<!doctype html><html><head></head><body></body></html>");
+        webkit_web_view_load_html(app.webview, warm_html.c_str(), "about:blank");
+    }
 
     GIOChannel* stdin_ch = g_io_channel_unix_new(STDIN_FILENO);
     g_io_channel_set_encoding(stdin_ch, nullptr, nullptr);
@@ -406,11 +607,12 @@ int main(int argc, char** argv) {
         &app);
     g_io_channel_unref(stdin_ch);
 
-    const guint term_id = g_unix_signal_add(SIGTERM, on_unix_signal, nullptr);
-    const guint int_id = g_unix_signal_add(SIGINT, on_unix_signal, nullptr);
+    const guint term_id = g_unix_signal_add(SIGTERM, on_unix_signal, &app);
+    const guint int_id = g_unix_signal_add(SIGINT, on_unix_signal, &app);
 
     gtk_main();
 
+    emit_closed_once(&app, "exit");
     if (watch_id > 0 && g_main_context_find_source_by_id(nullptr, watch_id)) g_source_remove(watch_id);
     if (term_id > 0 && g_main_context_find_source_by_id(nullptr, term_id)) g_source_remove(term_id);
     if (int_id > 0 && g_main_context_find_source_by_id(nullptr, int_id)) g_source_remove(int_id);

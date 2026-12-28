@@ -21,6 +21,46 @@ namespace fs = std::filesystem;
 
 namespace {
 
+inline char ascii_lower_ch(char c) noexcept {
+    const unsigned char u = static_cast<unsigned char>(c);
+    return (u >= 'A' && u <= 'Z') ? static_cast<char>(u - 'A' + 'a') : static_cast<char>(u);
+}
+
+inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (ascii_lower_ch(a[i]) != ascii_lower_ch(b[i])) return false;
+    }
+    return true;
+}
+
+inline size_t find_html_tag_gt(std::string_view html, size_t start) noexcept {
+    char quote = 0;
+    for (size_t j = start; j < html.size(); ++j) {
+        const char c = html[j];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            return j;
+        }
+    }
+    // Unclosed quote in malformed HTML: fall back to raw '>' scan so rest of page isn't dropped.
+    return html.find('>', start);
+}
+
+inline bool istarts_with_close_tag(std::string_view html, size_t pos, std::string_view tag_low) noexcept {
+    if (pos + 2 + tag_low.size() > html.size()) return false;
+    if (html[pos] != '<' || html[pos + 1] != '/') return false;
+    for (size_t k = 0; k < tag_low.size(); ++k) {
+        if (ascii_lower_ch(html[pos + 2 + k]) != tag_low[k]) return false;
+    }
+    if (pos + 2 + tag_low.size() == html.size()) return true;
+    const unsigned char next = static_cast<unsigned char>(html[pos + 2 + tag_low.size()]);
+    return next == '>' || next == '/' || std::isspace(next) != 0;
+}
+
 std::string lower_str(std::string_view sv) {
     std::string out;
     out.reserve(sv.size());
@@ -772,27 +812,35 @@ std::string DocReader::strip_html_to_text(std::string_view html) {
     const size_t n = html.size();
 
     auto skip_until_close_tag = [&](std::string_view tag_low) {
-        const std::string needle = "</" + std::string(tag_low);
         while (i < n) {
-            if (html[i] == '<' && i + needle.size() <= n && lower_str(html.substr(i, needle.size())) == needle) {
-                const size_t gt = html.find('>', i + needle.size());
+            const size_t lt = html.find('<', i);
+            if (lt == std::string_view::npos) {
+                i = n;
+                return;
+            }
+            if (istarts_with_close_tag(html, lt, tag_low)) {
+                const size_t gt = html.find('>', lt + 2 + tag_low.size());
                 i = (gt == std::string_view::npos) ? n : gt + 1;
                 return;
             }
-            ++i;
+            i = lt + 1;
         }
+    };
+
+    auto tag_eq = [](std::string_view raw_tag, std::string_view low_literal) noexcept {
+        return iequals_ascii(raw_tag, low_literal);
     };
 
     while (i < n) {
         if (html[i] == '<') {
-            if (html.substr(i, 4) == "<!--") {
+            if (i + 4 <= n && html.substr(i, 4) == "<!--") {
                 const size_t end = html.find("-->", i + 4);
                 i = (end == std::string_view::npos) ? n : end + 3;
                 continue;
             }
-            const size_t gt = html.find('>', i + 1);
+            const size_t gt = find_html_tag_gt(html, i + 1);
             if (gt == std::string_view::npos) break;
-            std::string_view inner = html.substr(i + 1, gt - i - 1);
+            const std::string_view inner = html.substr(i + 1, gt - i - 1);
             i = gt + 1;
 
             bool closing = false;
@@ -803,19 +851,34 @@ std::string DocReader::strip_html_to_text(std::string_view html) {
                 ++tstart;
             }
             size_t tend = tstart;
-            while (tend < inner.size() && (std::isalnum(static_cast<unsigned char>(inner[tend])) || inner[tend] == '-')) ++tend;
-            const std::string tag = lower_str(inner.substr(tstart, tend - tstart));
-
-            if (!closing && (tag == "script" || tag == "style" || tag == "noscript")) {
-                skip_until_close_tag(tag);
-                continue;
+            while (tend < inner.size() &&
+                   (std::isalnum(static_cast<unsigned char>(inner[tend])) || inner[tend] == '-')) {
+                ++tend;
             }
-            if (tag == "br" || tag == "hr" || tag == "p" || tag == "div" || tag == "li" ||
-                tag == "tr" || tag == "section" || tag == "article" || tag == "header" ||
-                tag == "footer" || tag == "h1" || tag == "h2" || tag == "h3" ||
-                tag == "h4" || tag == "h5" || tag == "h6" || tag == "pre" || tag == "blockquote") {
+            const std::string_view tag = inner.substr(tstart, tend - tstart);
+
+            if (!closing) {
+                if (tag_eq(tag, "script")) {
+                    skip_until_close_tag("script");
+                    continue;
+                }
+                if (tag_eq(tag, "style")) {
+                    skip_until_close_tag("style");
+                    continue;
+                }
+                if (tag_eq(tag, "noscript")) {
+                    skip_until_close_tag("noscript");
+                    continue;
+                }
+            }
+            if (tag_eq(tag, "br") || tag_eq(tag, "hr") || tag_eq(tag, "p") || tag_eq(tag, "div") ||
+                tag_eq(tag, "li") || tag_eq(tag, "tr") || tag_eq(tag, "section") ||
+                tag_eq(tag, "article") || tag_eq(tag, "header") || tag_eq(tag, "footer") ||
+                tag_eq(tag, "h1") || tag_eq(tag, "h2") || tag_eq(tag, "h3") ||
+                tag_eq(tag, "h4") || tag_eq(tag, "h5") || tag_eq(tag, "h6") ||
+                tag_eq(tag, "pre") || tag_eq(tag, "blockquote")) {
                 out.push_back('\n');
-            } else if (tag == "td" || tag == "th") {
+            } else if (tag_eq(tag, "td") || tag_eq(tag, "th")) {
                 if (!closing) out.push_back('\t');
             } else {
                 out.push_back(' ');

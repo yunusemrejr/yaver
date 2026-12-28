@@ -141,6 +141,25 @@ void ContinuousKvRing::append(uint32_t layer, uint32_t step_slot, int64_t logica
     page->pos[row] = logical_pos;
 }
 
+void ContinuousKvRing::overwrite_last(uint32_t layer, uint32_t step_slot, int64_t logical_pos,
+                                      const float* k_raw, const float* v_raw) {
+    SlotBuffer* s = get_slot_mut(layer, step_slot);
+    if (!s || !k_raw || !v_raw) return;
+    const uint32_t active = s->meta.sink_len + s->meta.ring_len;
+    if (active == 0) return;
+
+    const uint32_t phys = physical_index(*s, active - 1u);
+    auto& page = s->pages[phys / kPageTokens];
+    if (!page) page = std::make_shared<Page>(kv_dim_);
+    else if (page.use_count() > 1) page = std::make_shared<Page>(*page);
+    const uint32_t row = phys % kPageTokens;
+    auto* key = page->data.data() + static_cast<size_t>(row) * kv_dim_;
+    quant::f32_to_f16_avx2(k_raw, key, static_cast<int>(kv_dim_));
+    quant::f32_to_f16_avx2(v_raw, key + static_cast<size_t>(kPageTokens) * kv_dim_,
+                           static_cast<int>(kv_dim_));
+    page->pos[row] = logical_pos;
+}
+
 uint32_t ContinuousKvRing::active_len(uint32_t layer, uint32_t step_slot) const noexcept {
     const SlotBuffer* s = get_slot(layer, step_slot);
     return s ? (s->meta.sink_len + s->meta.ring_len) : 0u;
@@ -159,6 +178,10 @@ uint32_t ContinuousKvRing::ring_len(uint32_t layer, uint32_t step_slot) const no
 uint64_t ContinuousKvRing::evicted_count(uint32_t layer, uint32_t step_slot) const noexcept {
     const SlotBuffer* s = get_slot(layer, step_slot);
     return s ? s->meta.evicted_count : 0u;
+}
+
+bool ContinuousKvRing::has_evictions(uint32_t layer, uint32_t step_slot) const noexcept {
+    return evicted_count(layer, step_slot) > 0;
 }
 
 uint64_t ContinuousKvRing::total_pushed(uint32_t layer, uint32_t step_slot) const noexcept {
@@ -241,6 +264,16 @@ int ContinuousKvRing::effective_query_pos(uint32_t layer, uint32_t step_slot,
     return static_cast<int>(std::clamp<int64_t>(rel, 0, static_cast<int64_t>(total_cap_ * 2)));
 }
 
+int64_t ContinuousKvRing::next_key_rope_pos(uint32_t layer, uint32_t step_slot,
+                                            int64_t logical_pos) const noexcept {
+    const SlotBuffer* s = get_slot(layer, step_slot);
+    if (!s) return 0;
+    if (s->meta.sink_len < cfg_.sink_tokens) {
+        return static_cast<int64_t>(s->meta.sink_len);
+    }
+    return logical_pos;
+}
+
 KvRingSnapshot ContinuousKvRing::snapshot_metadata() const {
     KvRingSnapshot snap;
     snap.lineage = lineage_;
@@ -311,6 +344,79 @@ bool ContinuousKvRing::rollback_to(const KvRingSnapshot& snap) {
     return true;
 }
 
+bool ContinuousKvRing::keep_prefix_since(const KvRingSnapshot& pre_snap, uint32_t keep_tokens) {
+    if (!initialized_) return false;
+    if (pre_snap.lineage != lineage_ ||
+        pre_snap.num_layers != cfg_.num_layers ||
+        pre_snap.sink_capacity != cfg_.sink_tokens ||
+        pre_snap.ring_capacity != cfg_.ring_capacity ||
+        pre_snap.slots.size() != slots_.size()) {
+        return false;
+    }
+    if (pre_snap.next_logical_pos < 0 ||
+        pre_snap.next_logical_pos > std::numeric_limits<int64_t>::max() - static_cast<int64_t>(keep_tokens)) {
+        return false;
+    }
+
+    bool any_advanced = false;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        const auto& pre = pre_snap.slots[i];
+        const auto& cur = slots_[i].meta;
+        if (pre.sink_len > cfg_.sink_tokens ||
+            pre.ring_len > cfg_.ring_capacity ||
+            pre.ring_head >= cfg_.ring_capacity) {
+            return false;
+        }
+        const uint64_t pre_sink = std::min<uint64_t>(pre.total_pushed, cfg_.sink_tokens);
+        const uint64_t pre_rolling = pre.total_pushed - pre_sink;
+        const uint64_t pre_ring_len = std::min<uint64_t>(pre_rolling, cfg_.ring_capacity);
+        if (pre.sink_len != pre_sink ||
+            pre.ring_len != pre_ring_len ||
+            pre.ring_head != pre_rolling % cfg_.ring_capacity ||
+            pre.evicted_count != pre_rolling - pre_ring_len) {
+            return false;
+        }
+        if (cur.evicted_count != pre.evicted_count || cur.total_pushed < pre.total_pushed) {
+            return false;
+        }
+        const uint64_t delta = cur.total_pushed - pre.total_pushed;
+        if (delta != 0) {
+            if (delta < static_cast<uint64_t>(keep_tokens)) {
+                return false;
+            }
+            if (pre.total_pushed > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(keep_tokens)) {
+                return false;
+            }
+            any_advanced = true;
+        }
+    }
+
+    if (keep_tokens > 0 && !any_advanced) {
+        return false;
+    }
+
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        const auto& pre = pre_snap.slots[i];
+        auto& cur = slots_[i].meta;
+        if (cur.total_pushed > pre.total_pushed) {
+            const uint64_t total = pre.total_pushed + static_cast<uint64_t>(keep_tokens);
+            const uint64_t sink = std::min<uint64_t>(total, cfg_.sink_tokens);
+            const uint64_t rolling = total - sink;
+            const uint64_t ring_len = std::min<uint64_t>(rolling, cfg_.ring_capacity);
+            const uint64_t ring_head = rolling % cfg_.ring_capacity;
+            const uint64_t evicted = rolling - ring_len;
+            cur.sink_len = static_cast<uint32_t>(sink);
+            cur.ring_len = static_cast<uint32_t>(ring_len);
+            cur.ring_head = static_cast<uint32_t>(ring_head);
+            cur.evicted_count = evicted;
+            cur.total_pushed = total;
+        }
+    }
+    next_logical_pos_ = pre_snap.next_logical_pos + static_cast<int64_t>(keep_tokens);
+    lineage_ = new_lineage();
+    return true;
+}
+
 void ContinuousKvRing::sync_slot_from_zero(uint32_t layer, uint32_t dst_slot) {
     if (!initialized_ || layer >= cfg_.num_layers || dst_slot == 0) return;
     if (dst_slot >= layer_slot_count_[layer]) return;
@@ -318,6 +424,75 @@ void ContinuousKvRing::sync_slot_from_zero(uint32_t layer, uint32_t dst_slot) {
     SlotBuffer& dst = slots_[layer_slot_offset_[layer] + dst_slot];
     lineage_ = new_lineage();
     dst = src;
+}
+
+void ContinuousKvRing::sync_slot_tail_from_zero(uint32_t layer, uint32_t dst_slot) {
+    if (!initialized_ || layer >= cfg_.num_layers || dst_slot == 0) return;
+    if (dst_slot >= layer_slot_count_[layer]) return;
+    const SlotBuffer& src = slots_[layer_slot_offset_[layer]];
+    SlotBuffer& dst = slots_[layer_slot_offset_[layer] + dst_slot];
+
+    if (dst.meta.total_pushed >= src.meta.total_pushed) {
+        return;
+    }
+
+    const uint64_t delta64 = src.meta.total_pushed - dst.meta.total_pushed;
+    const uint32_t src_active = src.meta.sink_len + src.meta.ring_len;
+    if (dst.meta.total_pushed == 0 ||
+        delta64 >= static_cast<uint64_t>(total_cap_) ||
+        static_cast<uint64_t>(src_active) < delta64 ||
+        (src.meta.evicted_count > 0 && delta64 > static_cast<uint64_t>(src.meta.ring_len))) {
+        lineage_ = new_lineage();
+        dst = src;
+        return;
+    }
+
+    const uint32_t delta = static_cast<uint32_t>(delta64);
+    const uint32_t start_idx = src_active - delta;
+    for (uint32_t j = 0; j < delta; ++j) {
+        const uint32_t src_phys = physical_index(src, start_idx + j);
+        if (!src.pages[src_phys / kPageTokens]) {
+            lineage_ = new_lineage();
+            dst = src;
+            return;
+        }
+    }
+
+    const size_t dim = static_cast<size_t>(kv_dim_);
+    const size_t row_bytes = dim * sizeof(uint16_t);
+    const size_t v_page_offset = static_cast<size_t>(kPageTokens) * dim;
+
+    for (uint32_t j = 0; j < delta; ++j) {
+        const uint32_t src_phys = physical_index(src, start_idx + j);
+        const auto& src_page = src.pages[src_phys / kPageTokens];
+        const uint32_t src_row = src_phys % kPageTokens;
+
+        uint32_t dst_phys = 0;
+        if (dst.meta.sink_len < cfg_.sink_tokens) {
+            dst_phys = dst.meta.sink_len++;
+        } else {
+            dst_phys = cfg_.sink_tokens + dst.meta.ring_head;
+            dst.meta.ring_head = (dst.meta.ring_head + 1u) % cfg_.ring_capacity;
+            if (dst.meta.ring_len < cfg_.ring_capacity) {
+                ++dst.meta.ring_len;
+            } else {
+                ++dst.meta.evicted_count;
+            }
+        }
+        ++dst.meta.total_pushed;
+
+        auto& dst_page = dst.pages[dst_phys / kPageTokens];
+        if (!dst_page) dst_page = std::make_shared<Page>(dim);
+        else if (dst_page.use_count() > 1) dst_page = std::make_shared<Page>(*dst_page);
+        const uint32_t dst_row = dst_phys % kPageTokens;
+
+        const uint16_t* sk = src_page->data.data() + static_cast<size_t>(src_row) * dim;
+        uint16_t* dk = dst_page->data.data() + static_cast<size_t>(dst_row) * dim;
+        std::memcpy(dk, sk, row_bytes);
+        std::memcpy(dk + v_page_offset, sk + v_page_offset, row_bytes);
+        dst_page->pos[dst_row] = src_page->pos[src_row];
+    }
+    lineage_ = new_lineage();
 }
 
 bool ContinuousKvRing::save_metadata(const std::string& path) const {

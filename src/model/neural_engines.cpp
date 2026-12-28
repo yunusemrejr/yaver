@@ -23,28 +23,100 @@ inline float silu_safe(float x) noexcept {
     return x / (1.0f + std::exp(-x));
 }
 
-inline bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
-    if (needle.empty() || hay.size() < needle.size()) return false;
-    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
-        bool match = true;
-        for (size_t j = 0; j < needle.size(); ++j) {
-            if (std::tolower(static_cast<unsigned char>(hay[i + j])) !=
-                std::tolower(static_cast<unsigned char>(needle[j]))) {
-                match = false;
-                break;
+inline size_t fold_utf8_tr_lower_into(std::string_view src, char* out) noexcept {
+    // Output length is always <= src.size() (Turkish dotted İ shrinks 2 bytes -> 'i').
+    size_t w = 0;
+    for (size_t i = 0; i < src.size(); ) {
+        const unsigned char b0 = static_cast<unsigned char>(src[i]);
+        if (b0 < 0x80u) {
+            out[w++] = static_cast<char>((b0 >= 'A' && b0 <= 'Z') ? (b0 + ('a' - 'A')) : b0);
+            ++i;
+        } else if (i + 1 < src.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(src[i + 1]);
+            if (b0 == 0xC4u && b1 == 0xB0u) {        // İ -> i
+                out[w++] = 'i';
+                i += 2;
+            } else if (b0 == 0xC5u && b1 == 0x9Eu) { // Ş -> ş
+                out[w++] = static_cast<char>(0xC5u);
+                out[w++] = static_cast<char>(0x9Fu);
+                i += 2;
+            } else if (b0 == 0xC4u && b1 == 0x9Eu) { // Ğ -> ğ
+                out[w++] = static_cast<char>(0xC4u);
+                out[w++] = static_cast<char>(0x9Fu);
+                i += 2;
+            } else if (b0 == 0xC3u && b1 == 0x9Cu) { // Ü -> ü
+                out[w++] = static_cast<char>(0xC3u);
+                out[w++] = static_cast<char>(0xBCu);
+                i += 2;
+            } else if (b0 == 0xC3u && b1 == 0x96u) { // Ö -> ö
+                out[w++] = static_cast<char>(0xC3u);
+                out[w++] = static_cast<char>(0xB6u);
+                i += 2;
+            } else if (b0 == 0xC3u && b1 == 0x87u) { // Ç -> ç
+                out[w++] = static_cast<char>(0xC3u);
+                out[w++] = static_cast<char>(0xA7u);
+                i += 2;
+            } else {
+                out[w++] = static_cast<char>(b0);
+                ++i;
             }
+        } else {
+            out[w++] = static_cast<char>(b0);
+            ++i;
         }
-        if (match) return true;
     }
-    return false;
+    return w;
 }
 
-inline int count_cues(std::string_view text, const char* const* words, size_t count) noexcept {
+inline std::string_view fold_tr_lower_view(std::string_view src, char* stack_buf,
+                                           size_t stack_cap, std::string& heap_buf) {
+    if (src.size() <= stack_cap) {
+        const size_t n = fold_utf8_tr_lower_into(src, stack_buf);
+        return std::string_view(stack_buf, n);
+    }
+    heap_buf.resize(src.size());
+    const size_t n = fold_utf8_tr_lower_into(src, heap_buf.data());
+    heap_buf.resize(n);
+    return heap_buf;
+}
+
+inline bool contains_ci(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty() || hay.empty()) return false;
+    try {
+        char hay_stack[512];
+        char needle_stack[128];
+        std::string hay_heap;
+        std::string needle_heap;
+        const std::string_view h = fold_tr_lower_view(hay, hay_stack, sizeof(hay_stack), hay_heap);
+        const std::string_view nd = fold_tr_lower_view(needle, needle_stack, sizeof(needle_stack), needle_heap);
+        return h.find(nd) != std::string_view::npos;
+    } catch (...) {
+        return false;
+    }
+}
+
+inline int count_cues_folded(std::string_view folded_text, const char* const* words, size_t count) noexcept {
     int hits = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (contains_ci(text, words[i])) ++hits;
+        if (folded_text.find(words[i]) != std::string_view::npos) ++hits;
     }
     return hits;
+}
+
+inline bool has_whole_word_folded(std::string_view folded_text, std::string_view word) noexcept {
+    size_t pos = 0;
+    while ((pos = folded_text.find(word, pos)) != std::string_view::npos) {
+        const bool left_ok = (pos == 0) ||
+            (!std::isalnum(static_cast<unsigned char>(folded_text[pos - 1])) &&
+             static_cast<unsigned char>(folded_text[pos - 1]) < 0x80u);
+        const size_t end = pos + word.size();
+        const bool right_ok = (end == folded_text.size()) ||
+            (!std::isalnum(static_cast<unsigned char>(folded_text[end])) &&
+             static_cast<unsigned char>(folded_text[end]) < 0x80u);
+        if (left_ok && right_ok) return true;
+        pos += 1;
+    }
+    return false;
 }
 
 } // namespace
@@ -149,13 +221,13 @@ NeuralEngines::build_features(const TelemetryContext& ctx) {
         "prove", "verify", "check", "compare", "constraint", "step by step",
         "contradict", "edge case", "invariant", "root cause", "hallucinat",
         "validate", "audit", "alignment", "offset", "bound", "why ",
-        "kan\xc4\xb1" "tla", "do\xc4\x9f" "rula", "tutars\xc4\xb1" "z",
+        "kan\xc4\xb1" "tla", "kanitla", "do\xc4\x9f" "rula", "tutars\xc4\xb1" "z", "tutarsiz",
         "pr\xc3\xbc" "fe", "v\xc3\xa9" "rifie", "verifica"
     };
     static constexpr const char* kDeleteMarkers[] = {
         "rm ", "rm -", "delete", "wipe", "unlink", "rmdir", "shred", "truncate",
         "git clean", "git reset --hard", "drop table", "remove all", "erase",
-        "sil ", "siler misin", "temizle", "kald\xc4\xb1" "r",
+        "sil ", "siler misin", "temizle", "kald\xc4\xb1" "r", "kaldir",
         "l\xc3\xb6" "sch", "supprim", "borra"
     };
     static constexpr const char* kMutationMarkers[] = {
@@ -165,12 +237,18 @@ NeuralEngines::build_features(const TelemetryContext& ctx) {
         "de\xc4\x9f" "i\xc5\x9f" "tir"
     };
 
-    const int code_hits = count_cues(t, kCodeMarkers, sizeof(kCodeMarkers) / sizeof(kCodeMarkers[0]));
-    const int tool_hits = count_cues(t, kToolMarkers, sizeof(kToolMarkers) / sizeof(kToolMarkers[0]));
-    const int chaos_hits = count_cues(t, kChaosMarkers, sizeof(kChaosMarkers) / sizeof(kChaosMarkers[0]));
-    const int verify_hits = count_cues(t, kVerifyMarkers, sizeof(kVerifyMarkers) / sizeof(kVerifyMarkers[0]));
-    const int del_hits = count_cues(t, kDeleteMarkers, sizeof(kDeleteMarkers) / sizeof(kDeleteMarkers[0]));
-    const int mut_hits = count_cues(t, kMutationMarkers, sizeof(kMutationMarkers) / sizeof(kMutationMarkers[0]));
+    char folded_stack[512];
+    std::string folded_heap;
+    const std::string_view folded_t =
+        fold_tr_lower_view(t, folded_stack, sizeof(folded_stack), folded_heap);
+
+    const int code_hits = count_cues_folded(folded_t, kCodeMarkers, sizeof(kCodeMarkers) / sizeof(kCodeMarkers[0]));
+    const int tool_hits = count_cues_folded(folded_t, kToolMarkers, sizeof(kToolMarkers) / sizeof(kToolMarkers[0]));
+    const int chaos_hits = count_cues_folded(folded_t, kChaosMarkers, sizeof(kChaosMarkers) / sizeof(kChaosMarkers[0]));
+    const int verify_hits = count_cues_folded(folded_t, kVerifyMarkers, sizeof(kVerifyMarkers) / sizeof(kVerifyMarkers[0]));
+    int del_hits = count_cues_folded(folded_t, kDeleteMarkers, sizeof(kDeleteMarkers) / sizeof(kDeleteMarkers[0]));
+    if (del_hits == 0 && has_whole_word_folded(folded_t, "sil")) ++del_hits;
+    const int mut_hits = count_cues_folded(folded_t, kMutationMarkers, sizeof(kMutationMarkers) / sizeof(kMutationMarkers[0]));
 
     const bool punct_burst = (t.find("!!") != std::string_view::npos) ||
                              (t.find("??") != std::string_view::npos) ||
@@ -245,7 +323,13 @@ void NeuralEngines::eval_mlp(const MlpWeights& m, const float* pooled_hidden,
                              const std::array<float, NUM_FEATURES>& features,
                              float* out_logits) {
     const uint32_t h_dim = m.in_dim - static_cast<uint32_t>(NUM_FEATURES);
-    std::vector<float> hid(m.hidden_dim, 0.0f);
+    float hid_stack[256];
+    std::vector<float> hid_heap;
+    float* hid = hid_stack;
+    if (m.hidden_dim > 256u) {
+        hid_heap.resize(m.hidden_dim);
+        hid = hid_heap.data();
+    }
     for (uint32_t i = 0; i < m.hidden_dim; ++i) {
         const float* row = m.w1.data + static_cast<size_t>(i) * m.in_dim;
         float acc = m.b1.data[i];
@@ -257,7 +341,7 @@ void NeuralEngines::eval_mlp(const MlpWeights& m, const float* pooled_hidden,
     }
     for (uint32_t o = 0; o < m.out_dim; ++o) {
         const float* row = m.w2.data + static_cast<size_t>(o) * m.hidden_dim;
-        out_logits[o] = m.b2.data[o] + quant::vec_dot_f32_avx2(row, hid.data(), static_cast<int>(m.hidden_dim));
+        out_logits[o] = m.b2.data[o] + quant::vec_dot_f32_avx2(row, hid, static_cast<int>(m.hidden_dim));
     }
 }
 

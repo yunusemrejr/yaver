@@ -1,9 +1,12 @@
 #pragma once
 
+#include "cognition/pillar_c_facade.hpp"
 #include "knowledge/bg_ml_supervisor.hpp"
+#include "knowledge/cognitive_controller.hpp"
 #include "knowledge/knowledge_ml.hpp"
 #include "knowledge/library04k.hpp"
 #include "knowledge/popup_templates.hpp"
+#include "knowledge/yun_bridge.hpp"
 #include "memory/jarvis_memory.hpp"
 #include "model/compute_pool.hpp"
 #include "model/engine.hpp"
@@ -97,6 +100,12 @@ public:
     const YaverModelEngine& engine() const noexcept { return engine_; }
     knowledge::Library04K& knowledge() noexcept { return kb_; }
     const knowledge::Library04K& knowledge() const noexcept { return kb_; }
+    knowledge::YunLiveBridge& yun_bridge() noexcept { return yun_bridge_; }
+    const knowledge::YunLiveBridge& yun_bridge() const noexcept { return yun_bridge_; }
+    knowledge::CognitiveController& cognitive() noexcept { return cognitive_; }
+    const knowledge::CognitiveController& cognitive() const noexcept { return cognitive_; }
+    cognition::PillarCOrchestrator& pillar_c() noexcept { return pillar_c_; }
+    const cognition::PillarCOrchestrator& pillar_c() const noexcept { return pillar_c_; }
     knowledge::BackgroundMLSupervisor& bg_ml() noexcept { return bg_ml_; }
     const knowledge::BackgroundMLSupervisor& bg_ml() const noexcept { return bg_ml_; }
     knowledge::PopupTemplateEngine& popup_templates() noexcept { return popup_templates_; }
@@ -125,6 +134,7 @@ private:
     std::string cmd_loop(std::string_view arg);
     std::string cmd_cpu(std::string_view arg);
     std::string cmd_kb(std::string_view arg);
+    std::string cmd_yun(std::string_view arg);
     std::string cmd_popup(std::string_view arg);
     std::string cmd_lora(std::string_view arg);
     std::string cmd_feedback(std::string_view arg);
@@ -142,7 +152,8 @@ private:
     bool cancelled() const noexcept;
     void maybe_open_assisted_popup(std::string_view active_user_text,
                                    std::string_view assistant_output,
-                                   bool wants_file_save);
+                                   bool wants_file_save,
+                                   bool prefer_report_popup = false);
     std::string build_system_prompt() const;
     std::vector<float> memory_embedding(std::string_view text) const;
     std::deque<std::string> pending_personal_queries_;
@@ -158,6 +169,7 @@ private:
     bool save_learning(const memory::TurnRecord* expected = nullptr, std::string_view metadata = {});
     int64_t learning_revision_ = 0;
     uint64_t saved_bandit_updates_ = 0;
+    uint64_t saved_reranker_updates_ = 0;
     uint64_t saved_observations_ = 0;
     uint64_t saved_evolutions_ = 0;
     uint64_t saved_heals_ = 0;
@@ -177,7 +189,7 @@ private:
     std::string resolved_model_path_;
     std::string resolved_loras_dir_;
     std::string resolved_popup_helper_;
-    std::atomic<int> force_loop_depth_{0}; // 0 = auto, 1 = L1, 2 = L2
+    std::atomic<int> force_loop_depth_{0}; // 0 = auto, 1..4 = forced
     bool last_tool_ok_ = true;
     int error_streak_ = 0;
     std::atomic<tui::MascotState> sticky_mascot_{tui::MascotState::IDLE};
@@ -215,6 +227,9 @@ private:
     std::unique_ptr<memory::JarvisMemory> memory_;
     YaverModelEngine engine_;
     knowledge::Library04K kb_;
+    knowledge::YunLiveBridge yun_bridge_;
+    knowledge::CognitiveController cognitive_;
+    cognition::PillarCOrchestrator pillar_c_;
     knowledge::KnowledgeRerankerMLP kb_reranker_;
     knowledge::PopupTemplateEngine popup_templates_;
     knowledge::BackgroundMLSupervisor bg_ml_;

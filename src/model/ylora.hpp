@@ -89,7 +89,7 @@ struct LoraStatus {
 };
 
 struct ActiveLoraItem {
-    const YloraAdapter* adapter = nullptr;
+    std::shared_ptr<const YloraAdapter> adapter;
     float eff_scale = 0.0f;
 };
 
@@ -128,6 +128,18 @@ public:
                           BlockQ8_0* scratch_mid_q8, int scratch_q8_cap,
                           int num_threads = 1) const;
 
+    // Lockless fused Q+K+V parallel weighted delta injection (single ComputePool dispatch)
+    void apply_delta_view_qkv(const ActiveLoraView& view, uint32_t layer,
+                              const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                              float* q, int q_dim, float* k, int kv_dim, float* v, int kv_dim2,
+                              int num_threads = 1) const;
+
+    // Lockless fused Gate+Up parallel weighted delta injection (single ComputePool dispatch)
+    void apply_delta_view_gate_up(const ActiveLoraView& view, uint32_t layer,
+                                  const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                                  float* gate, float* up, int ffn_dim,
+                                  int num_threads = 1) const;
+
     // Lockless batched parallel weighted delta injection (prefill chunk, shares B reads across batch_size)
     void apply_delta_view_batch(const ActiveLoraView& view, uint32_t layer, LoraProjId proj,
                                 const BlockQ8_0* x_q8_batch, const float* x_f32_batch,
@@ -145,7 +157,7 @@ public:
 
 private:
     struct Slot {
-        std::unique_ptr<YloraAdapter> adapter;
+        std::shared_ptr<YloraAdapter> adapter;
         float auto_weight = 0.0f;
         float override_weight = 0.0f;
         bool overridden = false;

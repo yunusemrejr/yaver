@@ -264,7 +264,43 @@ void test_delete_shield_and_permissions(const fs::path& ws, const fs::path& data
     };
     tools::ToolRuntime rt(cfg);
 
-    check(tools::ToolRuntime::tool_names().size() == 24, "exactly 24 tools registered");
+    check(tools::ToolRuntime::tool_names().size() == 27, "exactly 27 tools registered");
+
+    // SSRF guard must block loopback, RFC1918, metadata, and .local URLs even offline/online
+    {
+        for (const char* bad_url : {
+                 "http://127.0.0.1/admin",
+                 "http://localhost:8080/secret",
+                 "http://169.254.169.254/latest/meta-data/",
+                 "http://10.0.0.1/internal",
+                 "http://[::1]/test"}) {
+            json::Value uargs = json::Value::make_object();
+            uargs["url"] = bad_url;
+            const auto ur = rt.execute("web_fetch", uargs);
+            check(!ur.ok, std::string("SSRF guard rejects ") + bad_url);
+        }
+    }
+
+    // computer_search must find files and content while pruning noise directories (node_modules, build)
+    {
+        fs::create_directories(ws / "src_mod");
+        fs::create_directories(ws / "node_modules" / "pkg");
+        {
+            std::ofstream f(ws / "src_mod" / "alpha_kernel.cpp");
+            f << "// unique_yaver_needle_token_42\nint alpha_kernel_entry() { return 42; }\n";
+        }
+        {
+            std::ofstream f(ws / "node_modules" / "pkg" / "noise.js");
+            f << "// unique_yaver_needle_token_42\n";
+        }
+        json::Value cs_args = json::Value::make_object();
+        cs_args["query"] = "unique_yaver_needle_token_42";
+        const auto cr = rt.execute("computer_search", cs_args);
+        check(cr.ok && cr.output.find("alpha_kernel.cpp") != std::string::npos,
+              "computer_search locates needle in project source");
+        check(cr.output.find("node_modules") == std::string::npos,
+              "computer_search prunes node_modules noise");
+    }
 
     // Hard DeleteShield checks.
     const std::vector<std::string> bad_cmds = {
@@ -752,6 +788,31 @@ int main() {
     test_tool_call_parser();
     test_knowledge_and_popup_tools(kb_ws, kb_data);
     test_connectivity_raii();
+
+    // UTF-8 Turkish case-folding & anti-repetition recall filter regression
+    {
+        const fs::path tr_dir = base / "tr_mem";
+        fs::create_directories(tr_dir);
+        memory::JarvisMemory tr_mem(tr_dir.string());
+        check(tr_mem.record_turn_and_persist("user", "Benim adım İSMAİL") > 0,
+              "Record Turkish uppercase name declaration");
+        check(tr_mem.personal_answer("Adım ne?").find("İSMAİL") != std::string::npos,
+              "Recall Turkish uppercase name");
+        check(tr_mem.record_turn_and_persist("user", "Adım İsmail değil") > 0,
+              "Retract Turkish name across UTF-8 case difference (İSMAİL vs İsmail)");
+        check(tr_mem.personal_answer("Adım ne?").empty(),
+              "Retracted Turkish name is no longer answered");
+        // Repetitive assistant turns must be filtered from recall context
+        const std::string rep_loop =
+            "The server failed to start because of port conflict. "
+            "The server failed to start because of port conflict. "
+            "The server failed to start because of port conflict. "
+            "The server failed to start because of port conflict.";
+        check(tr_mem.record_turn_and_persist("assistant", rep_loop) > 0, "Record repetitive turn");
+        const std::string ctx = tr_mem.build_recall_context("port conflict", {}, 1200, 0, true);
+        check(ctx.find("port conflict") == std::string::npos,
+              "Repetitive historical assistant turn is excluded from recall context");
+    }
 
     // Note: intentionally not deleting test temp files from C++ runtime code.
     std::cout << "Passed: " << g_pass << ", Failed: " << g_fail << ", TempDir: " << root << "\n";

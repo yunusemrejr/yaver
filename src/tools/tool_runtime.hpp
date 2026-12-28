@@ -2,6 +2,7 @@
 
 #include "knowledge/library04k.hpp"
 #include "knowledge/popup_templates.hpp"
+#include "knowledge/yun_bridge.hpp"
 #include "memory/jarvis_memory.hpp"
 #include "popup/popup_manager.hpp"
 #include "tools/connectivity.hpp"
@@ -62,6 +63,7 @@ struct ToolRuntimeConfig {
     memory::JarvisMemory* memory = nullptr;
     const ConnectivityMonitor* connectivity = nullptr;
     const knowledge::Library04K* knowledge = nullptr;
+    const knowledge::YunLiveBridge* yun_bridge = nullptr;
     const knowledge::PopupTemplateEngine* popup_templates = nullptr;
     popup::PopupManager* popups = nullptr;
     PermissionCallback permission_cb;
@@ -69,7 +71,7 @@ struct ToolRuntimeConfig {
 
 class ToolRuntime {
 public:
-    static constexpr size_t kToolCount = 24;
+    static constexpr size_t kToolCount = 27;
     static const std::array<std::string_view, kToolCount>& tool_names() noexcept;
 
     explicit ToolRuntime(ToolRuntimeConfig cfg);
@@ -105,6 +107,7 @@ private:
     ToolResult tool_list_dir(const json::Value& args);
     ToolResult tool_find_files(const json::Value& args);
     ToolResult tool_grep_text(const json::Value& args);
+    ToolResult tool_computer_search(const json::Value& args);
     ToolResult tool_write_file(const json::Value& args);
     ToolResult tool_edit_file(const json::Value& args);
     ToolResult tool_run_terminal(const json::Value& args);
@@ -119,6 +122,8 @@ private:
     ToolResult tool_doc_list(const json::Value& args);
     ToolResult tool_knowledge_search(const json::Value& args);
     ToolResult tool_knowledge_read(const json::Value& args);
+    ToolResult tool_yun_search(const json::Value& args);
+    ToolResult tool_yun_read(const json::Value& args);
     ToolResult tool_popup_open(const json::Value& args);
     ToolResult tool_popup_update(const json::Value& args);
     ToolResult tool_popup_list(const json::Value& args);
@@ -144,6 +149,7 @@ private:
     memory::JarvisMemory* memory_ = nullptr;
     const ConnectivityMonitor* connectivity_ = nullptr;
     const knowledge::Library04K* knowledge_ = nullptr;
+    const knowledge::YunLiveBridge* yun_bridge_ = nullptr;
     const knowledge::PopupTemplateEngine* popup_templates_ = nullptr;
     popup::PopupManager* popups_ = nullptr;
     mutable std::mutex perm_mu_;

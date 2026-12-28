@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -1099,6 +1100,1228 @@ void test_engine_kv_lora_ml() {
     std::filesystem::remove_all(base_dir, ec);
 }
 
+// ============================================================================
+// Pillar A Comprehensive Mathematical-Invariant & Regression Test Suite
+// ============================================================================
+int g_pa_assertions = 0;
+
+#define PA_CHECK(cond, msg)                                                                    \
+    do {                                                                                       \
+        ++g_pa_assertions;                                                                     \
+        if (!(cond)) {                                                                         \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " << (msg) << "\n";    \
+            ++g_failures;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+uint64_t pa_fnv1a_64(const void* data, size_t len) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+class MockGrammarConstraint final : public cognition::ILogitConstraint {
+public:
+    explicit MockGrammarConstraint(std::vector<int32_t> forced_seq,
+                                   std::vector<int32_t> allowed_choice = {})
+        : forced_seq_(std::move(forced_seq)), allowed_choice_(std::move(allowed_choice)) {}
+
+    size_t mask_logits(float* logits, size_t vocab_size) const override {
+        if (!logits || vocab_size == 0) return 0;
+        const int32_t f = forced_next_token();
+        if (f >= 0 && static_cast<size_t>(f) < vocab_size) {
+            for (size_t i = 0; i < vocab_size; ++i) {
+                if (static_cast<int32_t>(i) != f) {
+                    logits[i] = -std::numeric_limits<float>::infinity();
+                }
+            }
+            return 1;
+        }
+        if (allowed_choice_.empty()) return vocab_size;
+        size_t kept = 0;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const bool ok = std::find(allowed_choice_.begin(), allowed_choice_.end(),
+                                      static_cast<int32_t>(i)) != allowed_choice_.end();
+            if (!ok) {
+                logits[i] = -std::numeric_limits<float>::infinity();
+            } else {
+                ++kept;
+            }
+        }
+        return kept;
+    }
+
+    int32_t forced_next_token() const noexcept override {
+        if (cursor_ < forced_seq_.size()) {
+            return forced_seq_[cursor_];
+        }
+        return -1;
+    }
+
+    bool accept(int32_t token_id) override {
+        if (cursor_ < forced_seq_.size()) {
+            if (token_id != forced_seq_[cursor_]) return false;
+            ++cursor_;
+            return true;
+        }
+        if (!allowed_choice_.empty() &&
+            std::find(allowed_choice_.begin(), allowed_choice_.end(), token_id) ==
+                allowed_choice_.end()) {
+            return false;
+        }
+        ++extra_accepted_;
+        return true;
+    }
+
+    bool is_complete() const noexcept override {
+        return terminal_after_ > 0 && (cursor_ + extra_accepted_) >= terminal_after_;
+    }
+
+    void reset() override {
+        cursor_ = 0;
+        extra_accepted_ = 0;
+    }
+
+    cognition::ConstraintSnapshot snapshot() const override {
+        cognition::ConstraintSnapshot s;
+        s.cursor = static_cast<uint32_t>(cursor_);
+        s.depth = static_cast<uint32_t>(extra_accepted_);
+        s.state_id = (static_cast<uint64_t>(cursor_) << 32) | extra_accepted_;
+        return s;
+    }
+
+    void restore(const cognition::ConstraintSnapshot& snap) override {
+        cursor_ = snap.cursor;
+        extra_accepted_ = snap.depth;
+    }
+
+    void set_terminal_after(size_t total_tokens) noexcept { terminal_after_ = total_tokens; }
+
+private:
+    std::vector<int32_t> forced_seq_;
+    std::vector<int32_t> allowed_choice_;
+    size_t cursor_ = 0;
+    size_t extra_accepted_ = 0;
+    size_t terminal_after_ = 0;
+};
+
+class ChoiceThenForceConstraint final : public cognition::ILogitConstraint {
+public:
+    explicit ChoiceThenForceConstraint(std::vector<int32_t> allowed_set, size_t max_tokens)
+        : allowed_(std::move(allowed_set)), max_tokens_(max_tokens) {}
+
+    size_t mask_logits(float* logits, size_t vocab_size) const override {
+        size_t kept = 0;
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const bool ok = std::find(allowed_.begin(), allowed_.end(),
+                                      static_cast<int32_t>(i)) != allowed_.end();
+            if (!ok) logits[i] = -std::numeric_limits<float>::infinity();
+            else ++kept;
+        }
+        return kept;
+    }
+
+    int32_t forced_next_token() const noexcept override { return -1; }
+
+    bool accept(int32_t token_id) override {
+        const bool ok = std::find(allowed_.begin(), allowed_.end(), token_id) != allowed_.end();
+        if (!ok) return false;
+        history_.push_back(token_id);
+        return true;
+    }
+
+    bool is_complete() const noexcept override { return history_.size() >= max_tokens_; }
+    void reset() override { history_.clear(); }
+
+    cognition::ConstraintSnapshot snapshot() const override {
+        cognition::ConstraintSnapshot s;
+        s.cursor = static_cast<uint32_t>(history_.size());
+        s.stack.assign(history_.begin(), history_.end());
+        return s;
+    }
+
+    void restore(const cognition::ConstraintSnapshot& snap) override {
+        history_.assign(snap.stack.begin(), snap.stack.end());
+        ++restores;
+    }
+
+    mutable size_t restores = 0;
+
+private:
+    std::vector<int32_t> allowed_;
+    size_t max_tokens_ = 0;
+    std::vector<int32_t> history_;
+};
+
+class CycleForcingConstraint final : public cognition::ILogitConstraint {
+public:
+    explicit CycleForcingConstraint(std::vector<int32_t> period) : period_(std::move(period)) {}
+
+    size_t mask_logits(float* logits, size_t vocab_size) const override {
+        const int32_t f = forced_next_token();
+        for (size_t i = 0; i < vocab_size; ++i) {
+            if (static_cast<int32_t>(i) != f) logits[i] = -std::numeric_limits<float>::infinity();
+        }
+        return 1;
+    }
+
+    int32_t forced_next_token() const noexcept override {
+        return period_.empty() ? -1 : period_[idx_ % period_.size()];
+    }
+
+    bool accept(int32_t token_id) override {
+        if (token_id != forced_next_token()) return false;
+        ++idx_;
+        return true;
+    }
+
+    bool is_complete() const noexcept override { return false; }
+    void reset() override { idx_ = 0; }
+
+    cognition::ConstraintSnapshot snapshot() const override {
+        cognition::ConstraintSnapshot s;
+        s.cursor = static_cast<uint32_t>(idx_);
+        return s;
+    }
+
+    void restore(const cognition::ConstraintSnapshot& snap) override {
+        idx_ = snap.cursor;
+    }
+
+private:
+    std::vector<int32_t> period_;
+    size_t idx_ = 0;
+};
+
+void test_pillar_a_quant_regressions() {
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+
+    // 1. Quantization F16 overflow / NaN / Inf safety (NO Inf*0 = NaN)
+    {
+        std::vector<float> bad(64, 0.0f);
+        bad[0] = 1e12f;
+        bad[1] = -1e12f;
+        bad[2] = nan_v;
+        bad[3] = pinf;
+        bad[4] = ninf;
+        bad[5] = 3.5f;
+        bad[32] = 1e12f;
+        bad[33] = -1e12f;
+        bad[34] = nan_v;
+        bad[35] = pinf;
+        bad[36] = ninf;
+        bad[37] = -2.25f;
+
+        std::vector<BlockQ8_0> q8_a(2), q8_b(2);
+        std::vector<BlockQ4_0> q4_a(2);
+        quant::quantize_row_q8_0(bad.data(), q8_a.data(), 64);
+        quant::quantize_row_q4_0(bad.data(), q4_a.data(), 64);
+        std::vector<float> normal(64, 0.5f);
+        quant::quantize_row_q8_0(normal.data(), q8_b.data(), 64);
+
+        for (int b = 0; b < 2; ++b) {
+            PA_CHECK(std::isfinite(yvr_f16_to_f32(q8_a[b].d)),
+                     "quantize_row_q8_0 must produce finite F16 scale on huge/NaN/Inf inputs");
+            PA_CHECK(std::isfinite(yvr_f16_to_f32(q4_a[b].d)),
+                     "quantize_row_q4_0 must produce finite F16 scale on huge/NaN/Inf inputs");
+        }
+        const float dot_q8 = quant::vec_dot_q8_0_q8_0(q8_a.data(), q8_b.data(), 64);
+        const float dot_q8_s = quant::vec_dot_q8_0_q8_0_scalar(q8_a.data(), q8_b.data(), 64);
+        const float dot_q4 = quant::vec_dot_q4_0_q8_0(q4_a.data(), q8_b.data(), 64);
+        const float dot_q4_s = quant::vec_dot_q4_0_q8_0_scalar(q4_a.data(), q8_b.data(), 64);
+        PA_CHECK(std::isfinite(dot_q8) && std::isfinite(dot_q8_s),
+                 "Q8_0 vec_dot must be finite on overflow/NaN/Inf inputs");
+        PA_CHECK(std::isfinite(dot_q4) && std::isfinite(dot_q4_s),
+                 "Q4_0 vec_dot must be finite on overflow/NaN/Inf inputs");
+    }
+
+    // 2. f32_to_f16_avx2 clamping (AVX2 lane + scalar tail)
+    {
+        const std::vector<float> src = {
+            1e9f, -1e9f, nan_v, pinf, ninf, 0.0f, 1.5f, -2.5f,
+            1e9f, -1e9f, nan_v, pinf, ninf
+        };
+        std::vector<uint16_t> dst(src.size(), 0xFFFFu);
+        std::vector<float> rt(src.size(), 0.0f);
+        quant::f32_to_f16_avx2(src.data(), dst.data(), static_cast<int>(src.size()));
+        quant::f16_to_f32_avx2(dst.data(), rt.data(), static_cast<int>(src.size()));
+        PA_CHECK(rt[0] == 65504.0f && rt[8] == 65504.0f,
+                 "f32_to_f16_avx2 must clamp +1e9f to +65504.0f (SIMD and tail)");
+        PA_CHECK(rt[1] == -65504.0f && rt[9] == -65504.0f,
+                 "f32_to_f16_avx2 must clamp -1e9f to -65504.0f (SIMD and tail)");
+        PA_CHECK(rt[2] == 0.0f && rt[3] == 0.0f && rt[4] == 0.0f &&
+                 rt[10] == 0.0f && rt[11] == 0.0f && rt[12] == 0.0f,
+                 "f32_to_f16_avx2 must map NaN/+Inf/-Inf to 0.0f (SIMD and tail)");
+        PA_CHECK(rt[6] == 1.5f && rt[7] == -2.5f,
+                 "f32_to_f16_avx2 must preserve ordinary representable floats");
+    }
+
+    // 3. matvec_q8_0 and matvec_q8_0_batch (B=1,2,4,5,8) vs scalar for normal [-127,127] and -128*-128
+    {
+        std::mt19937 rng(701);
+        constexpr int kOut = 67;
+        constexpr int kIn = 128;
+        constexpr int kBlocks = kIn / 32;
+        std::vector<BlockQ8_0> w(static_cast<size_t>(kOut) * kBlocks);
+        for (int r = 0; r < kOut; ++r) {
+            for (int b = 0; b < kBlocks; ++b) {
+                BlockQ8_0& blk = w[static_cast<size_t>(r) * kBlocks + b];
+                blk.d = yvr_f32_to_f16(std::ldexp(1.0f, -6));
+                if (r == 0 || (r == kOut - 1 && b == kBlocks - 1)) {
+                    std::memset(blk.qs, -128, 32);
+                } else {
+                    for (int j = 0; j < 32; ++j) {
+                        blk.qs[j] = static_cast<int8_t>((static_cast<int>(rng() % 255)) - 127);
+                    }
+                }
+            }
+        }
+        for (int B : {1, 2, 4, 5, 8}) {
+            std::vector<BlockQ8_0> x(static_cast<size_t>(B) * kBlocks);
+            for (int bi = 0; bi < B; ++bi) {
+                for (int b = 0; b < kBlocks; ++b) {
+                    BlockQ8_0& blk = x[static_cast<size_t>(bi) * kBlocks + b];
+                    blk.d = yvr_f32_to_f16(std::ldexp(1.0f, -5));
+                    if (bi == 0 || (bi == B - 1 && b == kBlocks - 1)) {
+                        std::memset(blk.qs, -128, 32);
+                    } else {
+                        for (int j = 0; j < 32; ++j) {
+                            blk.qs[j] = static_cast<int8_t>((static_cast<int>(rng() % 255)) - 127);
+                        }
+                    }
+                }
+            }
+            std::vector<float> y_bat(static_cast<size_t>(B) * kOut, 0.0f);
+            std::vector<float> y_mv(kOut, 0.0f);
+            quant::matvec_q8_0_batch(w.data(), x.data(), y_bat.data(), B, kOut, kIn, 3);
+            float max_err = 0.0f;
+            for (int bi = 0; bi < B; ++bi) {
+                quant::matvec_q8_0(w.data(), x.data() + static_cast<size_t>(bi) * kBlocks,
+                                   y_mv.data(), kOut, kIn, 3);
+                for (int r = 0; r < kOut; ++r) {
+                    const float ref = quant::vec_dot_q8_0_q8_0_scalar(
+                        w.data() + static_cast<size_t>(r) * kBlocks,
+                        x.data() + static_cast<size_t>(bi) * kBlocks, kIn);
+                    max_err = std::max(max_err, std::fabs(y_bat[static_cast<size_t>(bi) * kOut + r] - ref));
+                    max_err = std::max(max_err, std::fabs(y_mv[r] - ref));
+                }
+            }
+            PA_CHECK(max_err < 1e-4f,
+                     "matvec_q8_0 / batch mismatch vs scalar for B=" + std::to_string(B) +
+                     " err=" + std::to_string(max_err));
+        }
+    }
+
+    // 4. matvec_q4_0_batch (B=2,4,8,12,16) vs matvec_q4_0 within 1e-4
+    {
+        std::mt19937 rng(702);
+        constexpr int kOut = 67;
+        constexpr int kIn = 128;
+        constexpr int kBlocks = kIn / 32;
+        auto wf = rand_vec(static_cast<size_t>(kOut) * kIn, 0.5f, rng);
+        std::vector<BlockQ4_0> wq(static_cast<size_t>(kOut) * kBlocks);
+        for (int r = 0; r < kOut; ++r) {
+            quant::quantize_row_q4_0(wf.data() + static_cast<size_t>(r) * kIn,
+                                     wq.data() + static_cast<size_t>(r) * kBlocks, kIn);
+        }
+        for (int B : {2, 4, 8, 12, 16}) {
+            auto xf = rand_vec(static_cast<size_t>(B) * kIn, 0.5f, rng);
+            std::vector<BlockQ8_0> xq(static_cast<size_t>(B) * kBlocks);
+            for (int bi = 0; bi < B; ++bi) {
+                quant::quantize_row_q8_0(xf.data() + static_cast<size_t>(bi) * kIn,
+                                         xq.data() + static_cast<size_t>(bi) * kBlocks, kIn);
+            }
+            std::vector<float> y_bat(static_cast<size_t>(B) * kOut, 0.0f);
+            std::vector<float> y_ref(kOut, 0.0f);
+            quant::matvec_q4_0_batch(wq.data(), xq.data(), y_bat.data(), B, kOut, kIn, 3);
+            float max_err = 0.0f;
+            for (int bi = 0; bi < B; ++bi) {
+                quant::matvec_q4_0(wq.data(), xq.data() + static_cast<size_t>(bi) * kBlocks,
+                                   y_ref.data(), kOut, kIn, 3);
+                for (int r = 0; r < kOut; ++r) {
+                    max_err = std::max(max_err, std::fabs(y_bat[static_cast<size_t>(bi) * kOut + r] - y_ref[r]));
+                }
+            }
+            PA_CHECK(max_err < 1e-4f,
+                     "matvec_q4_0_batch mismatch vs matvec_q4_0 for B=" + std::to_string(B) +
+                     " err=" + std::to_string(max_err));
+        }
+    }
+
+    // 5. vec_dot_q8_0_f32_prefix skips poisoned tail [active_cols..31]
+    {
+        for (int active_cols : {1, 7, 13, 16, 25, 31, 49}) {
+            const int n_blocks = (active_cols + 31) / 32;
+            const int padded = n_blocks * 32;
+            std::vector<BlockQ8_0> blk(static_cast<size_t>(n_blocks));
+            std::vector<float> x(static_cast<size_t>(padded), 0.0f);
+            float ref = 0.0f;
+            for (int b = 0; b < n_blocks; ++b) {
+                const float d = 0.25f * static_cast<float>(b + 1);
+                blk[b].d = yvr_f32_to_f16(d);
+                const float actual_d = yvr_f16_to_f32(blk[b].d);
+                for (int j = 0; j < 32; ++j) {
+                    const int idx = b * 32 + j;
+                    if (idx < active_cols) {
+                        blk[b].qs[j] = static_cast<int8_t>((idx % 15) - 7);
+                        x[idx] = 0.1f * static_cast<float>((idx % 9) + 1);
+                        ref += actual_d * static_cast<float>(blk[b].qs[j]) * x[idx];
+                    } else {
+                        blk[b].qs[j] = 127;
+                        x[idx] = (j % 3 == 0) ? nan_v : ((j % 3 == 1) ? pinf : 1e30f);
+                    }
+                }
+            }
+            const float got = quant::vec_dot_q8_0_f32_prefix(blk.data(), x.data(), active_cols);
+            PA_CHECK(std::isfinite(got) && std::fabs(got - ref) < 1e-4f,
+                     "vec_dot_q8_0_f32_prefix must ignore poisoned tail for active_cols=" +
+                     std::to_string(active_cols));
+        }
+    }
+
+    // 6. softmax_inplace exact 0.0f underflow & non-finite safety
+    {
+        std::vector<float> sm = {
+            0.0f, -1000.0f, nan_v, pinf, ninf, 1.0f, 2.0f, -1000.0f,
+            -1000.0f, 0.5f, nan_v
+        };
+        quant::softmax_inplace(sm.data(), static_cast<int>(sm.size()));
+        float sum = 0.0f;
+        bool all_fin = true;
+        for (float v : sm) {
+            all_fin = all_fin && std::isfinite(v) && v >= 0.0f;
+            sum += v;
+        }
+        PA_CHECK(all_fin && std::fabs(sum - 1.0f) < 1e-5f,
+                 "softmax_inplace must stay finite and sum to 1 with non-finite entries");
+        PA_CHECK(sm[1] == 0.0f && sm[7] == 0.0f && sm[8] == 0.0f,
+                 "softmax_inplace must output exact 0.0f for -1000.0f underflow");
+        PA_CHECK(sm[2] == 0.0f && sm[3] == 0.0f && sm[4] == 0.0f && sm[10] == 0.0f,
+                 "softmax_inplace must output exact 0.0f for NaN/+Inf/-Inf entries");
+    }
+
+    // 7. rope_apply_cached_pos parity vs rope_apply_inplace at pos=17 and pos=1000000
+    {
+        quant::RopeTable rtab;
+        rtab.init(256, 64, 5000000.0f);
+        std::mt19937 rng(703);
+        const auto base = rand_vec(128, 1.0f, rng);
+        for (int64_t pos : {int64_t{17}, int64_t{1000000}}) {
+            std::vector<float> v_ref = base;
+            std::vector<float> v_got = base;
+            quant::rope_apply_inplace(v_ref.data(), 2, 64, static_cast<int>(pos), 5000000.0f);
+            quant::rope_apply_cached_pos(v_got.data(), 2, 64, pos, rtab);
+            float max_err = 0.0f;
+            bool all_fin = true;
+            for (size_t i = 0; i < v_got.size(); ++i) {
+                all_fin = all_fin && std::isfinite(v_got[i]);
+                max_err = std::max(max_err, std::fabs(v_got[i] - v_ref[i]));
+            }
+            PA_CHECK(all_fin && max_err < 1e-3f,
+                     "rope_apply_cached_pos mismatch at pos=" + std::to_string(pos) +
+                     " err=" + std::to_string(max_err));
+        }
+    }
+}
+
+void test_pillar_a_lora_regressions() {
+    const std::string base_dir = "/tmp/yaver_pa_lora_" + std::to_string(static_cast<unsigned long>(::getpid()));
+    std::filesystem::create_directories(base_dir);
+    constexpr uint32_t kLayers = 2, kH = 64, kFfn = 128, kQ = 64, kKV = 32;
+
+    const std::string p_strict = base_dir + "/strict.ylora";
+    const std::string p_struct = base_dir + "/struct_opt.ylora";
+    const std::string p_golang = base_dir + "/golang_helper.ylora";
+    const std::string p_tr = base_dir + "/tr_helper.ylora";
+    const std::string p_turkish = base_dir + "/turkish_chat.ylora";
+    const std::string p_float_b = base_dir + "/code_f32.ylora";
+
+    PA_CHECK(write_synthetic_ylora(p_strict, "strict", 16, 32.0f, kLayers, kH, kFfn, kQ, kKV, 101),
+             "write strict.ylora");
+    PA_CHECK(write_synthetic_ylora(p_struct, "struct_opt", 16, 32.0f, kLayers, kH, kFfn, kQ, kKV, 102),
+             "write struct_opt.ylora");
+    PA_CHECK(write_synthetic_ylora(p_golang, "golang_helper", 16, 32.0f, kLayers, kH, kFfn, kQ, kKV, 103),
+             "write golang_helper.ylora");
+    PA_CHECK(write_synthetic_ylora(p_tr, "tr_helper", 16, 32.0f, kLayers, kH, kFfn, kQ, kKV, 104),
+             "write tr_helper.ylora");
+    PA_CHECK(write_synthetic_ylora(p_turkish, "turkish_chat", 16, 32.0f, kLayers, kH, kFfn, kQ, kKV, 105),
+             "write turkish_chat.ylora");
+    PA_CHECK(write_synthetic_ylora(p_float_b, "code_f32", 16, 32.0f, kLayers, kH, kFfn, kQ, kKV, 106, true),
+             "write code_f32.ylora");
+
+    // 1. Router slot token-boundary matching & multi-adapter normalization
+    {
+        DynamicLoraBank bank;
+        PA_CHECK(bank.load_adapter(p_strict) && bank.load_adapter(p_struct) &&
+                 bank.load_adapter(p_golang) && bank.load_adapter(p_tr) &&
+                 bank.load_adapter(p_turkish), "Load router-slot test adapters");
+        bank.set_auto_weights({0.0f, 0.0f, 0.8f, 0.0f});
+        PA_CHECK(bank.get_weight("strict") == 0.0f,
+                 "Adapter 'strict' must NOT map to Turkish/multilingual slot 2");
+        PA_CHECK(bank.get_weight("struct_opt") == 0.0f,
+                 "Adapter 'struct_opt' must NOT map to Turkish/multilingual slot 2");
+        PA_CHECK(bank.get_weight("golang_helper") == 0.0f,
+                 "Adapter 'golang_helper' must NOT map to Turkish/multilingual slot 2");
+        PA_CHECK(std::fabs(bank.get_weight("tr_helper") - 0.4f) < 1e-6f,
+                 "Adapter 'tr_helper' must map to slot 2 and split w/2");
+        PA_CHECK(std::fabs(bank.get_weight("turkish_chat") - 0.4f) < 1e-6f,
+                 "Adapter 'turkish_chat' must map to slot 2 and split w/2");
+    }
+
+    // 2. UAF safety: ActiveLoraView retains shared_ptr across unload_adapter() & clear()
+    {
+        DynamicLoraBank bank;
+        PA_CHECK(bank.load_adapter(p_tr) && bank.set_override("tr_helper", 0.75f),
+                 "Load adapter for UAF test");
+        ActiveLoraView view = bank.prepare_active_view(0.01f);
+        PA_CHECK(view.size() == 1, "Expected 1 active adapter in view");
+
+        std::mt19937 rng(704);
+        const auto x_f32 = rand_vec(kH, 0.5f, rng);
+        std::vector<BlockQ8_0> x_q8(kH / 32);
+        quant::quantize_row_q8_0(x_f32.data(), x_q8.data(), kH);
+        std::vector<float> y_before(kQ, 0.25f), y_after(kQ, 0.25f), scratch_mid(64, 0.0f);
+        std::vector<BlockQ8_0> scratch_q8(4);
+
+        bank.apply_delta_view(view, 0, LoraProjId::Q, x_q8.data(), x_f32.data(), kH,
+                              y_before.data(), kQ, scratch_mid.data(), 64, scratch_q8.data(), 4, 1);
+        PA_CHECK(bank.unload_adapter("tr_helper"), "Unload adapter while ActiveLoraView is live");
+        bank.clear();
+        bank.apply_delta_view(view, 0, LoraProjId::Q, x_q8.data(), x_f32.data(), kH,
+                              y_after.data(), kQ, scratch_mid.data(), 64, scratch_q8.data(), 4, 1);
+        PA_CHECK(y_before == y_after,
+                 "ActiveLoraView must produce identical delta after bank unload/clear");
+    }
+
+    // 3. Fused apply_delta_view_qkv & apply_delta_view_gate_up parity vs separate apply_delta_view
+    {
+        DynamicLoraBank bank;
+        PA_CHECK(bank.load_adapter(p_tr) && bank.load_adapter(p_float_b) &&
+                 bank.set_override("tr_helper", 0.55f) &&
+                 bank.set_override("code_f32", 0.45f), "Load adapters for fused LoRA test");
+        ActiveLoraView view = bank.prepare_active_view(0.01f);
+        PA_CHECK(view.size() == 2, "Expected 2 active adapters (Q8_0 B + F32 B)");
+
+        std::mt19937 rng(705);
+        const auto x_f32 = rand_vec(kH, 0.7f, rng);
+        std::vector<BlockQ8_0> x_q8(kH / 32);
+        quant::quantize_row_q8_0(x_f32.data(), x_q8.data(), kH);
+        std::vector<float> scratch_mid(64, 0.0f);
+        std::vector<BlockQ8_0> scratch_q8(4);
+
+        std::vector<float> q_ref = rand_vec(kQ, 0.3f, rng);
+        std::vector<float> k_ref = rand_vec(kKV, 0.3f, rng);
+        std::vector<float> v_ref = rand_vec(kKV, 0.3f, rng);
+        std::vector<float> q_fus = q_ref, k_fus = k_ref, v_fus = v_ref;
+        bank.apply_delta_view(view, 0, LoraProjId::Q, x_q8.data(), x_f32.data(), kH,
+                              q_ref.data(), kQ, scratch_mid.data(), 64, scratch_q8.data(), 4, 1);
+        bank.apply_delta_view(view, 0, LoraProjId::K, x_q8.data(), x_f32.data(), kH,
+                              k_ref.data(), kKV, scratch_mid.data(), 64, scratch_q8.data(), 4, 1);
+        bank.apply_delta_view(view, 0, LoraProjId::V, x_q8.data(), x_f32.data(), kH,
+                              v_ref.data(), kKV, scratch_mid.data(), 64, scratch_q8.data(), 4, 1);
+        bank.apply_delta_view_qkv(view, 0, x_q8.data(), x_f32.data(), kH,
+                                  q_fus.data(), kQ, k_fus.data(), kKV, v_fus.data(), kKV, 3);
+        float max_qkv_err = 0.0f;
+        for (size_t i = 0; i < kQ; ++i) max_qkv_err = std::max(max_qkv_err, std::fabs(q_ref[i] - q_fus[i]));
+        for (size_t i = 0; i < kKV; ++i) {
+            max_qkv_err = std::max(max_qkv_err, std::fabs(k_ref[i] - k_fus[i]));
+            max_qkv_err = std::max(max_qkv_err, std::fabs(v_ref[i] - v_fus[i]));
+        }
+        PA_CHECK(max_qkv_err < 1e-5f,
+                 "apply_delta_view_qkv diverged from separate apply_delta_view: " +
+                 std::to_string(max_qkv_err));
+
+        std::vector<float> g_ref = rand_vec(kFfn, 0.3f, rng);
+        std::vector<float> u_ref = rand_vec(kFfn, 0.3f, rng);
+        std::vector<float> g_fus = g_ref, u_fus = u_ref;
+        bank.apply_delta_view(view, 0, LoraProjId::GATE, x_q8.data(), x_f32.data(), kH,
+                              g_ref.data(), kFfn, scratch_mid.data(), 64, scratch_q8.data(), 4, 1);
+        bank.apply_delta_view(view, 0, LoraProjId::UP, x_q8.data(), x_f32.data(), kH,
+                              u_ref.data(), kFfn, scratch_mid.data(), 64, scratch_q8.data(), 4, 1);
+        bank.apply_delta_view_gate_up(view, 0, x_q8.data(), x_f32.data(), kH,
+                                      g_fus.data(), u_fus.data(), kFfn, 3);
+        float max_gu_err = 0.0f;
+        for (size_t i = 0; i < kFfn; ++i) {
+            max_gu_err = std::max(max_gu_err, std::fabs(g_ref[i] - g_fus[i]));
+            max_gu_err = std::max(max_gu_err, std::fabs(u_ref[i] - u_fus[i]));
+        }
+        PA_CHECK(max_gu_err < 1e-5f,
+                 "apply_delta_view_gate_up diverged from separate apply_delta_view: " +
+                 std::to_string(max_gu_err));
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+}
+
+void test_pillar_a_kv_ring_regressions() {
+    ContinuousKvRing ring;
+    KvRingConfig cfg;
+    cfg.num_layers = 1;
+    cfg.num_kv_heads = 1;
+    cfg.loop_start_layer = 0;
+    cfg.loop_end_layer = 1;
+    cfg.head_dim = 32;
+    cfg.sink_tokens = 2;
+    cfg.ring_capacity = 8;
+    PA_CHECK(ring.init(cfg), "Init KV ring for Pillar A regression tests");
+
+    std::vector<float> k0(32, 0.0f), v0(32, 0.0f), k1(32, 0.0f), v1(32, 0.0f);
+    for (int i = 0; i < 5; ++i) {
+        k0[0] = static_cast<float>(100 + i);
+        v0[0] = static_cast<float>(200 + i);
+        k1[0] = static_cast<float>(500 + i);
+        v1[0] = static_cast<float>(600 + i);
+        ring.append(0, 0, i, k0.data(), v0.data());
+        ring.append(0, 1, i, k1.data(), v1.data());
+        ring.advance_logical_pos();
+    }
+
+    // 1. sync_slot_tail_from_zero preserves historical pass-1 KVs and copies ONLY tail
+    for (int i = 5; i < 8; ++i) {
+        k0[0] = static_cast<float>(100 + i);
+        v0[0] = static_cast<float>(200 + i);
+        ring.append(0, 0, i, k0.data(), v0.data());
+        ring.advance_logical_pos();
+    }
+    ring.sync_slot_tail_from_zero(0, 1);
+    const float* kr = nullptr;
+    const float* vr = nullptr;
+    int64_t lpos = 0;
+    int epos = 0;
+    for (int i = 0; i < 5; ++i) {
+        PA_CHECK(ring.get_entry(0, 1, static_cast<uint32_t>(i), kr, vr, lpos, epos) &&
+                 kr[0] == static_cast<float>(500 + i) && vr[0] == static_cast<float>(600 + i),
+                 "sync_slot_tail_from_zero must preserve historical slot-1 KV entries");
+    }
+    for (int i = 5; i < 8; ++i) {
+        PA_CHECK(ring.get_entry(0, 1, static_cast<uint32_t>(i), kr, vr, lpos, epos) &&
+                 kr[0] == static_cast<float>(100 + i) && vr[0] == static_cast<float>(200 + i),
+                 "sync_slot_tail_from_zero must copy newly pushed slot-0 tail entries");
+    }
+
+    // 1b. Regression: post-eviction gap (sink=4, ring=12, dst=5, src=20 -> delta=15 > ring_len=12)
+    // must fall back to full COW copy and NEVER copy sink entries into ring!
+    {
+        KvRingConfig ev_cfg = cfg;
+        ev_cfg.sink_tokens = 4;
+        ev_cfg.ring_capacity = 12;
+        ContinuousKvRing ev_ring;
+        PA_CHECK(ev_ring.init(ev_cfg), "ev_ring init failed");
+        std::vector<float> ek(ev_ring.kv_dim(), 0.0f), ev(ev_ring.kv_dim(), 0.0f);
+        for (int i = 0; i < 5; ++i) {
+            ek[0] = static_cast<float>(i);
+            ev[0] = static_cast<float>(i);
+            ev_ring.append(0, 0, i, ek.data(), ev.data());
+            ev_ring.append(0, 1, i, ek.data(), ev.data());
+            ev_ring.advance_logical_pos();
+        }
+        for (int i = 5; i < 20; ++i) {
+            ek[0] = static_cast<float>(i);
+            ev[0] = static_cast<float>(i);
+            ev_ring.append(0, 0, i, ek.data(), ev.data());
+            ev_ring.advance_logical_pos();
+        }
+        ev_ring.sync_slot_tail_from_zero(0, 1);
+        PA_CHECK(ev_ring.total_pushed(0, 1) == 20 && ev_ring.evicted_count(0, 1) == 4,
+                 "Post-eviction sync_slot_tail_from_zero metadata mismatch");
+        for (uint32_t idx = 0; idx < ev_ring.active_len(0, 0); ++idx) {
+            const float *k0p = nullptr, *v0p = nullptr, *k1p = nullptr, *v1p = nullptr;
+            int64_t lp0 = 0, lp1 = 0;
+            int ep0 = 0, ep1 = 0;
+            PA_CHECK(ev_ring.get_entry(0, 0, idx, k0p, v0p, lp0, ep0) &&
+                     ev_ring.get_entry(0, 1, idx, k1p, v1p, lp1, ep1) &&
+                     lp0 == lp1 && ep0 == ep1 && k0p[0] == k1p[0] && v0p[0] == v1p[0],
+                     "Post-eviction sync_slot_tail_from_zero corrupted slot 1");
+        }
+    }
+
+    // 2. overwrite_last modifies newest entry in-place, preserves lengths, and respects COW checkpoint
+    const uint32_t act_before = ring.active_len(0, 0);
+    const uint64_t tot_before = ring.total_pushed(0, 0);
+    const auto ckpt = ring.checkpoint();
+    k0[0] = 999.0f;
+    v0[0] = 888.0f;
+    ring.overwrite_last(0, 0, 7, k0.data(), v0.data());
+    PA_CHECK(ring.active_len(0, 0) == act_before && ring.total_pushed(0, 0) == tot_before,
+             "overwrite_last must not change active_len or total_pushed");
+    PA_CHECK(ring.get_entry(0, 0, act_before - 1u, kr, vr, lpos, epos) &&
+             kr[0] == 999.0f && vr[0] == 888.0f,
+             "overwrite_last must update the newest entry in-place");
+    PA_CHECK(ring.restore(ckpt), "Restore COW checkpoint after overwrite_last");
+    PA_CHECK(ring.get_entry(0, 0, act_before - 1u, kr, vr, lpos, epos) &&
+             kr[0] == 107.0f && vr[0] == 207.0f,
+             "COW checkpoint must preserve original pre-overwrite entry");
+
+    // 3. keep_prefix_since O(1) non-wrapping rollback & eviction failure guard
+    const KvRingSnapshot pre_snap = ring.snapshot_metadata();
+    for (int i = 8; i < 10; ++i) {
+        k0[0] = static_cast<float>(300 + i);
+        v0[0] = static_cast<float>(400 + i);
+        ring.append(0, 0, i, k0.data(), v0.data());
+        ring.advance_logical_pos();
+    }
+    PA_CHECK(ring.keep_prefix_since(pre_snap, 1u),
+             "keep_prefix_since must succeed for non-wrapping speculative pushes");
+    PA_CHECK(ring.next_logical_pos() == pre_snap.next_logical_pos + 1 &&
+             ring.total_pushed(0, 0) == pre_snap.slots[0].total_pushed + 1u,
+             "keep_prefix_since must advance cursor/total_pushed by exactly keep_tokens");
+    PA_CHECK(ring.get_entry(0, 0, ring.active_len(0, 0) - 1u, kr, vr, lpos, epos) &&
+             kr[0] == 308.0f && vr[0] == 408.0f,
+             "keep_prefix_since must retain the kept prefix entry verbatim");
+
+    const KvRingSnapshot pre_evict = ring.snapshot_metadata();
+    for (int i = 9; i < 14; ++i) {
+        k0[0] = static_cast<float>(700 + i);
+        v0[0] = static_cast<float>(800 + i);
+        ring.append(0, 0, i, k0.data(), v0.data());
+        ring.advance_logical_pos();
+    }
+    PA_CHECK(!ring.keep_prefix_since(pre_evict, 1u),
+             "keep_prefix_since must return false cleanly when eviction occurred");
+}
+
+void test_pillar_a_neural_and_dynamic_ml_regressions() {
+    // 1. Turkish UTF-8 uppercase cues in NeuralEngines::build_features
+    {
+        TelemetryContext c;
+        c.prompt_text = "DO\xC4\x9ERULA";
+        auto f = NeuralEngines::build_features(c);
+        PA_CHECK(f[8] > 0.0f && f[5] > 0.0f, "DOGRULA uppercase Turkish must trigger verify & tr features");
+
+        c.prompt_text = "KALDIR";
+        f = NeuralEngines::build_features(c);
+        PA_CHECK(f[9] == 1.0f, "KALDIR uppercase Turkish must trigger delete_risk_flag");
+
+        c.prompt_text = "S\xC4\xB0L";
+        f = NeuralEngines::build_features(c);
+        PA_CHECK(f[9] == 1.0f && f[5] > 0.0f, "SIL uppercase Turkish must trigger delete_risk_flag & tr");
+
+        c.prompt_text = "D\xC3\x9CZENLE";
+        f = NeuralEngines::build_features(c);
+        PA_CHECK(f[10] == 1.0f && f[5] > 0.0f, "DUZENLE uppercase Turkish must trigger mutation_intent & tr");
+    }
+
+    // 2. RidgeIntentCalibrator prior class mapping
+    {
+        ml::RidgeIntentCalibrator ridge;
+        ml::DynamicMLInput in;
+        ml::DynamicMLOutput out;
+
+        in.features.fill(0.0f); in.features[3] = 1.0f;
+        ridge.evaluate(in, out);
+        PA_CHECK(out.predicted_intent == 1, "Ridge prior: code_hint f[3] must map to class 1 (code)");
+
+        in.features.fill(0.0f); in.features[4] = 1.0f;
+        ridge.evaluate(in, out);
+        PA_CHECK(out.predicted_intent == 2, "Ridge prior: tool_hint f[4] must map to class 2 (tool)");
+
+        in.features.fill(0.0f); in.features[5] = 1.0f;
+        ridge.evaluate(in, out);
+        PA_CHECK(out.predicted_intent == 4, "Ridge prior: turkish f[5] must map to class 4 (turkish)");
+
+        in.features.fill(0.0f); in.features[8] = 1.0f; in.features[9] = 1.0f;
+        ridge.evaluate(in, out);
+        PA_CHECK(out.predicted_intent == 5, "Ridge prior: verify f[8]+f[9] must map to class 5 (verify)");
+    }
+
+    // 3. LinUCBControllerBandit: adjust_reward variance invariance, YLUCB002/001, Thompson sampling
+    {
+        std::array<float, ml::LinUCBControllerBandit::CTX_DIM> ctx{};
+        ctx[0] = 0.4f; ctx[3] = 0.8f; ctx[5] = 0.2f; ctx[11] = 1.0f;
+
+        ml::LinUCBControllerBandit b0(0.5f);
+        // Push arms 1..5 down so arm 0 is always selected for clean variance measurement
+        for (int a = 1; a < static_cast<int>(ml::LinUCBControllerBandit::NUM_ARMS); ++a) {
+            b0.update(a, ctx, -1.0f);
+            b0.update(a, ctx, -1.0f);
+        }
+        b0.update(0, ctx, 0.0f);
+        float ucb_zero = 0.0f;
+        const int arm0 = b0.select_arm(ctx, &ucb_zero);
+        PA_CHECK(arm0 == 0, "Setup: arm 0 must win for variance check");
+
+        ml::LinUCBControllerBandit b_pos(0.5f), b_neg(0.5f), b_upd(0.5f);
+        const std::string base_bytes = b0.serialize_state();
+        PA_CHECK(b_pos.restore_state(base_bytes) && b_neg.restore_state(base_bytes) &&
+                 b_upd.restore_state(base_bytes), "YLUCB002 serialize/restore round-trip");
+
+        b_pos.adjust_reward(0, ctx, 0.0f, 0.4f);
+        b_neg.adjust_reward(0, ctx, 0.0f, -0.4f);
+        // Verify serialized A_data bytes are bit-for-bit identical while b shifted, and mean shifted.
+        float ucb_pos = 0.0f;
+        b_pos.select_arm(ctx, &ucb_pos);
+        const std::string pos_bytes = b_pos.serialize_state();
+        PA_CHECK(ucb_pos > ucb_zero + 1e-4f,
+                 "adjust_reward(+0.4) must increase theta^T x and UCB");
+        // Verify A_data matrix of arm 0 is byte-identical in YLUCB002 payload!
+        // Layout: 8(magic)+4(ver)+4(n_arms)+4(ext_d)+8(csum) = 28 hdr;
+        // payload: 4(alpha)+4(gamma)+8(total_updates)+8(pulls) = 24 before arm0.A_data (17*17*8 = 2312 bytes)
+        constexpr size_t kArm0AOffset = 28u + 4u + 4u + 8u + 8u;
+        constexpr size_t kArm0ABytes = 17u * 17u * sizeof(double);
+        PA_CHECK(base_bytes.size() == pos_bytes.size() &&
+                 std::memcmp(base_bytes.data() + kArm0AOffset,
+                             pos_bytes.data() + kArm0AOffset, kArm0ABytes) == 0,
+                 "adjust_reward must NOT alter A_data / UCB precision matrix");
+
+        // Also check symmetric mean cancellation using a 2-arm test via fresh bandit with huge negative others
+        ml::LinUCBControllerBandit c0(0.5f), cp(0.5f), cn(0.5f);
+        for (int a = 1; a < static_cast<int>(ml::LinUCBControllerBandit::NUM_ARMS); ++a) {
+            for (int r = 0; r < 6; ++r) c0.update(a, ctx, -1.0f);
+        }
+        c0.update(0, ctx, 0.0f);
+        cp.restore_state(c0.serialize_state());
+        cn.restore_state(c0.serialize_state());
+        cp.adjust_reward(0, ctx, 0.0f, 0.25f);
+        cn.adjust_reward(0, ctx, 0.0f, -0.25f);
+        float u0 = 0.0f, up = 0.0f, un = 0.0f;
+        const int a0 = c0.select_arm(ctx, &u0);
+        const int ap = cp.select_arm(ctx, &up);
+        const int an = cn.select_arm(ctx, &un);
+        PA_CHECK(a0 == 0 && ap == 0 && an == 0 &&
+                 std::fabs(0.5f * (up + un) - u0) < 1e-5f,
+                 "adjust_reward variance sqrt(x^T A^-1 x) before must equal variance after");
+
+        // Contrast with update(), which DOES shrink variance (increases precision)
+        b_upd.update(0, ctx, 0.0f);
+        float ucb_after_upd = 0.0f;
+        b_upd.select_arm(ctx, &ucb_after_upd);
+        PA_CHECK(ucb_after_upd < ucb_zero - 1e-4f,
+                 "update() must shrink UCB variance unlike adjust_reward()");
+
+        // Legacy YLUCB001 backward-compat load test
+        constexpr size_t kV1D = 16;
+        constexpr size_t kV1Arms = ml::LinUCBControllerBandit::NUM_ARMS;
+        std::vector<uint8_t> v1_payload;
+        auto push_bytes = [&](const void* ptr, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(ptr);
+            v1_payload.insert(v1_payload.end(), p, p + n);
+        };
+        const float v1_alpha = 0.35f;
+        const uint64_t v1_updates = 10u;
+        push_bytes(&v1_alpha, sizeof(v1_alpha));
+        push_bytes(&v1_updates, sizeof(v1_updates));
+        for (size_t a = 0; a < kV1Arms; ++a) {
+            std::array<double, kV1D * kV1D> A{};
+            std::array<double, kV1D> b{};
+            for (size_t i = 0; i < kV1D; ++i) A[i * kV1D + i] = 2.0; // A_data = I
+            if (a == 4) b[0] = 5.0; // strongly favor arm 4 on ctx[0]
+            const uint64_t pulls = (a == 4) ? 10u : 0u;
+            push_bytes(A.data(), sizeof(A));
+            push_bytes(b.data(), sizeof(b));
+            push_bytes(&pulls, sizeof(pulls));
+        }
+        std::string v1_bytes;
+        const char v1_magic[8] = {'Y', 'L', 'U', 'C', 'B', '0', '0', '1'};
+        const uint32_t v1_ver = 1u, v1_na = static_cast<uint32_t>(kV1Arms), v1_dim = static_cast<uint32_t>(kV1D);
+        const uint64_t v1_csum = pa_fnv1a_64(v1_payload.data(), v1_payload.size());
+        v1_bytes.append(v1_magic, sizeof(v1_magic));
+        v1_bytes.append(reinterpret_cast<const char*>(&v1_ver), sizeof(v1_ver));
+        v1_bytes.append(reinterpret_cast<const char*>(&v1_na), sizeof(v1_na));
+        v1_bytes.append(reinterpret_cast<const char*>(&v1_dim), sizeof(v1_dim));
+        v1_bytes.append(reinterpret_cast<const char*>(&v1_csum), sizeof(v1_csum));
+        v1_bytes.append(reinterpret_cast<const char*>(v1_payload.data()), v1_payload.size());
+
+        ml::LinUCBControllerBandit b_v1;
+        PA_CHECK(b_v1.restore_state(v1_bytes), "Legacy YLUCB001 backward-compat load must succeed");
+        PA_CHECK(b_v1.select_arm(ctx) == 4 && b_v1.total_updates() == 10u,
+                 "Legacy YLUCB001 must preserve learned arm 4 and update count");
+
+        // Thompson sampling produces finite valid arm selections
+        b0.set_thompson_sampling(true, 0.35f);
+        PA_CHECK(b0.thompson_sampling_enabled(), "Thompson sampling flag must read true");
+        bool ts_ok = true;
+        for (int s = 0; s < 32; ++s) {
+            float ts_score = 0.0f;
+            const int arm = b0.select_arm(ctx, &ts_score);
+            ts_ok = ts_ok && (arm >= 0 && arm < static_cast<int>(ml::LinUCBControllerBandit::NUM_ARMS)) &&
+                    std::isfinite(ts_score);
+        }
+        PA_CHECK(ts_ok, "Thompson sampling must yield finite valid arm selections");
+    }
+
+    // 4. ChaosAnomalyDetector: dual-regime repetition_collapse & Huber outlier gating
+    {
+        ml::ChaosAnomalyDetector det(0.72f);
+        ml::DynamicMLInput in;
+        ml::DynamicMLOutput out;
+        in.features.fill(0.1f);
+        in.token_entropy = 0.03f;
+        in.repetition_ratio = 0.45f;
+        det.evaluate(in, out);
+        PA_CHECK(out.repetition_collapse && out.escalate_loop && out.chaos_score >= 0.72f,
+                 "Low-entropy repetition collapse must trigger escalate_loop");
+
+        ml::ChaosAnomalyDetector robust(0.72f);
+        ml::DynamicMLOutput rout;
+        for (int i = 0; i < 20; ++i) {
+            ml::DynamicMLInput base;
+            base.features.fill(0.1f + 0.01f * static_cast<float>(i % 3));
+            robust.evaluate(base, rout);
+        }
+        ml::DynamicMLInput outlier;
+        outlier.features.fill(1e6f);
+        robust.evaluate(outlier, rout);
+        PA_CHECK(std::isfinite(rout.mahalanobis_dist) && std::isfinite(rout.chaos_score),
+                 "ChaosAnomalyDetector must remain finite on huge outlier");
+
+        ml::DynamicMLInput probe;
+        probe.features.fill(0.11f);
+        robust.evaluate(probe, rout);
+        PA_CHECK(rout.mahalanobis_dist < 1.0f,
+                 "Huber outlier gating must prevent a single 1e6 outlier from poisoning baseline");
+    }
+
+    // 5. EpisodicPCACompressor: coverage on dim >= 64 & orthonormality ||W W^T - I||_F < 1e-4
+    {
+        ml::EpisodicPCACompressor pca128(64, 0.02f);
+        std::vector<float> zeros(128, 0.0f);
+        (void)pca128.compress_and_update(zeros.data(), zeros.size(), false);
+        std::vector<float> e100(128, 0.0f);
+        e100[100] = 1.0f;
+        const auto sig100 = pca128.compress_and_update(e100.data(), e100.size(), false);
+        float norm_sq = 0.0f;
+        for (float v : sig100) norm_sq += v * v;
+        PA_CHECK(sig100.size() == 64 && norm_sq > 0.5f,
+                 "EpisodicPCACompressor basis must cover dims >= 64 (dim 100 non-zero)");
+
+        // Because compress_and_update tracks streaming mean_, probe with x = m + e_j so
+        // centered = ((s - 1) / s) * e_j is exact without mean contamination across columns.
+        auto measure_col_ortho_err = [&](ml::EpisodicPCACompressor& pca, size_t dim,
+                                         uint64_t s_after_updates,
+                                         const std::vector<float>& m_init) -> double {
+            std::vector<float> m = m_init;
+            uint64_t s = s_after_updates;
+            std::vector<std::vector<float>> cols(dim);
+            for (size_t j = 0; j < dim; ++j) {
+                std::vector<float> x = m;
+                x[j] += 1.0f;
+                cols[j] = pca.compress_and_update(x.data(), dim, false);
+                ++s;
+                m[j] += 1.0f / static_cast<float>(s);
+            }
+            double frob_sq = 0.0;
+            for (size_t i = 0; i < dim; ++i) {
+                for (size_t j = 0; j < dim; ++j) {
+                    double dot = 0.0;
+                    for (size_t r = 0; r < dim; ++r) {
+                        dot += static_cast<double>(cols[i][r]) * static_cast<double>(cols[j][r]);
+                    }
+                    const double diff = dot - ((i == j) ? 1.0 : 0.0);
+                    frob_sq += diff * diff;
+                }
+            }
+            return std::sqrt(frob_sq);
+        };
+
+        // Symmetric pairs keep mean_ == 0 exactly across updates.
+        constexpr size_t kDim = 16;
+        ml::EpisodicPCACompressor pca_mgs(kDim, 0.01f);
+        std::mt19937 rng2(706);
+        for (int pair = 0; pair < 28; ++pair) {
+            auto v = rand_vec(kDim, 1.0f, rng2);
+            std::vector<float> neg(kDim);
+            for (size_t d = 0; d < kDim; ++d) neg[d] = -v[d];
+            (void)pca_mgs.compress_and_update(v.data(), kDim, true);
+            (void)pca_mgs.compress_and_update(neg.data(), kDim, true);
+        }
+        // Step 56 hits exact MGS re-orthonormalization cadence (steps % 8 == 0).
+        const double frob_mgs = measure_col_ortho_err(pca_mgs, kDim, 56u, std::vector<float>(kDim, 0.0f));
+        PA_CHECK(frob_mgs < 1e-4,
+                 "EpisodicPCACompressor must maintain ||W W^T - I||_F < 1e-4 after MGS cadence (got " +
+                 std::to_string(frob_mgs) + ")");
+
+        // Also check step 50 directly (2 Sanger steps past step 48's MGS) with exact mean tracking.
+        ml::EpisodicPCACompressor pca_50(kDim, 0.01f);
+        std::mt19937 rng50(706);
+        for (int pair = 0; pair < 25; ++pair) {
+            auto v = rand_vec(kDim, 1.0f, rng50);
+            std::vector<float> neg(kDim);
+            for (size_t d = 0; d < kDim; ++d) neg[d] = -v[d];
+            (void)pca_50.compress_and_update(v.data(), kDim, true);
+            (void)pca_50.compress_and_update(neg.data(), kDim, true);
+        }
+        // Between MGS steps (step 50 = 2 Sanger updates past step 48 with ||v||~4), drift is bounded
+        // and finite, then snapped back to < 1e-4 on the next steps % 8 == 0 re-orthonormalization.
+        const double frob_50 = measure_col_ortho_err(pca_50, kDim, 50u, std::vector<float>(kDim, 0.0f));
+        PA_CHECK(std::isfinite(frob_50) && frob_50 < 0.25,
+                 "EpisodicPCACompressor bounded inter-MGS drift at step 50 (got " +
+                 std::to_string(frob_50) + ")");
+    }
+
+    // 6. OnlineCalibrator & EvcLoopEstimator
+    {
+        ml::OnlineCalibrator cal;
+        for (int i = 0; i < 24; ++i) cal.observe(0.95f, 0.0f);
+        PA_CHECK(cal.ece() > 0.5f && cal.brier_score() > 0.5f &&
+                 cal.is_degraded() && cal.trust_scale() < 1.0f,
+                 "OnlineCalibrator must detect miscalibration and damp trust_scale < 1.0");
+
+        ml::EvcLoopEstimator evc_win;
+        for (int i = 0; i < 6; ++i) {
+            evc_win.observe_turn(1, -0.5f);
+            evc_win.observe_turn(2, 0.9f);
+        }
+        PA_CHECK(evc_win.evaluate_evc(0.9f, 0.1f, 0.5f, 0.10f) > 0.0f,
+                 "EvcLoopEstimator must return positive EVC when L2 outperforms L1");
+
+        ml::EvcLoopEstimator evc_lose;
+        for (int i = 0; i < 6; ++i) {
+            evc_lose.observe_turn(1, 0.9f);
+            evc_lose.observe_turn(2, -0.5f);
+        }
+        PA_CHECK(evc_lose.evaluate_evc(0.2f, 0.9f, 0.0f, 0.40f) < 0.0f,
+                 "EvcLoopEstimator must return negative EVC when L1 wins & cpu_cost is high");
+    }
+}
+
+void test_pillar_a_engine_decoding_regressions() {
+    const std::string base_dir = "/tmp/yaver_pa_eng_" + std::to_string(static_cast<unsigned long>(::getpid()));
+    const std::string loras_dir = base_dir + "/loras";
+    const std::string model_path = base_dir + "/tiny.yvr";
+    std::filesystem::create_directories(loras_dir);
+    PA_CHECK(write_synthetic_yvr(model_path), "Write synthetic .yvr for Pillar A engine tests");
+
+    YaverModelEngine engine;
+    EngineConfig cfg;
+    cfg.model_path = model_path;
+    cfg.loras_dir = loras_dir;
+    cfg.sink_tokens_override = 4;
+    cfg.ring_capacity_override = 32;
+    cfg.num_threads = 4;
+    std::string err;
+    PA_CHECK(engine.load(cfg, &err), "Load synthetic .yvr: " + err);
+    const size_t V = engine.header().vocab_size;
+
+    // 1. Deduplicated repetition penalty: 20 repeats penalized ONCE (logits[t] / p), not p^20
+    {
+        std::vector<float> logits(V, 0.0f);
+        logits[10] = 10.0f;
+        logits[11] = -10.0f;
+        std::vector<int32_t> recent(20, 10);
+        recent.insert(recent.end(), 20, 11);
+        std::mt19937_64 rng(1);
+        (void)engine.sample_token(logits.data(), 0.0f, 1.0f, 0, recent, 1.5f, 64, rng);
+        PA_CHECK(std::fabs(logits[10] - (10.0f / 1.5f)) < 1e-5f,
+                 "Deduplicated rep penalty must divide positive logit ONCE by p");
+        PA_CHECK(std::fabs(logits[11] - (-10.0f * 1.5f)) < 1e-5f,
+                 "Deduplicated rep penalty must multiply negative logit ONCE by p");
+    }
+
+    // 2. DRY sequence-match penalty: 3-token repeat penalizes continuation only; single-token reuse gets 0
+    {
+        SamplingParams sp;
+        sp.repetition_penalty = 1.0f;
+        sp.frequency_penalty = 0.0f;
+        sp.presence_penalty = 0.0f;
+        sp.dry_multiplier = 0.8f;
+        sp.dry_base = 1.75f;
+        sp.dry_allowed_length = 2;
+        std::mt19937_64 rng(2);
+
+        std::vector<float> lg_seq(V, 1.0f);
+        const std::vector<int32_t> seq_hist = {20, 21, 22, 23, 99, 20, 21, 22};
+        (void)engine.sample_token_ex(lg_seq.data(), sp, 0.0f, 1.0f, seq_hist, rng);
+        PA_CHECK(lg_seq[23] < 1.0f - 0.5f && lg_seq[24] == 1.0f && lg_seq[20] == 1.0f,
+                 "DRY must penalize ONLY the continuation token of a repeated 3-gram");
+
+        std::vector<float> lg_single(V, 1.0f);
+        const std::vector<int32_t> single_hist = {30, 50, 31, 50, 32, 50};
+        (void)engine.sample_token_ex(lg_single.data(), sp, 0.0f, 1.0f, single_hist, rng);
+        bool unchanged = true;
+        for (float v : lg_single) unchanged = unchanged && (v == 1.0f);
+        PA_CHECK(unchanged, "DRY must apply ZERO penalty for single-token reuse");
+    }
+
+    // 3. Min-P filters low-probability noise & positive temp never clamps to 0.0f
+    {
+        SamplingParams sp;
+        sp.repetition_penalty = 1.0f;
+        sp.dry_multiplier = 0.0f;
+        sp.min_p = 0.1f;
+        sp.top_k = 0;
+        sp.adaptive_entropy_sampling = false;
+        std::mt19937_64 rng(3);
+        bool noise_seen = false;
+        for (int i = 0; i < 200; ++i) {
+            std::vector<float> lg(V, -100.0f);
+            lg[5] = 10.0f;
+            lg[6] = 0.0f; // exp(-10) << 0.1 * p_max
+            const int32_t tok = engine.sample_token_ex(lg.data(), sp, 1.0f, 1.0f, {}, rng);
+            if (tok != 5) noise_seen = true;
+        }
+        PA_CHECK(!noise_seen, "Min-P must filter low-probability noise tokens cleanly");
+
+        engine.reset_context();
+        GenerateRequest treq;
+        treq.prompt_tokens = {1, 2, 3, 4};
+        treq.sampling.temperature = 0.001f;
+        treq.sampling.max_new_tokens = 2;
+        const auto tres = engine.generate(treq);
+        PA_CHECK(tres.telemetry.effective_temperature >= 0.05f &&
+                 tres.telemetry.effective_temperature > 0.0f,
+                 "eff_temp must never clamp positive temperature to 0.0f");
+    }
+
+    // 4. Repetition watchdog stops on periodic cycle
+    {
+        engine.reset_context();
+        CycleForcingConstraint cyc({10, 11});
+        GenerateRequest wreq;
+        wreq.prompt_tokens = {1, 2, 3, 4};
+        wreq.sampling.max_new_tokens = 24;
+        wreq.sampling.temperature = 0.0f;
+        wreq.sampling.enable_repetition_watchdog = true;
+        wreq.sampling.enable_speculative_lookup = false;
+        wreq.logit_constraint = &cyc;
+        const auto wres = engine.generate(wreq);
+        PA_CHECK(wres.stopped_on_repetition,
+                 "Repetition watchdog must set stopped_on_repetition on periodic cycle");
+    }
+
+    // 5. ILogitConstraint mock: forcing, masking, accept, is_complete, snapshot/restore
+    {
+        engine.reset_context();
+        MockGrammarConstraint gc({12, 13, 14}, {20, 21, 22});
+        gc.set_terminal_after(6);
+        GenerateRequest greq;
+        greq.prompt_tokens = {1, 2, 3, 4, 12, 13, 14, 20};
+        greq.sampling.max_new_tokens = 12;
+        greq.sampling.temperature = 0.0f;
+        greq.sampling.force_loop_depth = 1;
+        greq.sampling.enable_speculative_lookup = true;
+        greq.sampling.speculative_draft_tokens = 3;
+        greq.sampling.enable_repetition_watchdog = false;
+        greq.logit_constraint = &gc;
+        const auto gres = engine.generate(greq);
+        PA_CHECK(gres.generated_tokens.size() == 6 &&
+                 gres.generated_tokens[0] == 12 &&
+                 gres.generated_tokens[1] == 13 &&
+                 gres.generated_tokens[2] == 14,
+                 "Grammar constraint must emit forced prefix tokens verbatim");
+        bool valid_tail = true;
+        for (size_t i = 3; i < gres.generated_tokens.size(); ++i) {
+            const int32_t t = gres.generated_tokens[i];
+            valid_tail = valid_tail && (t == 20 || t == 21 || t == 22);
+        }
+        PA_CHECK(valid_tail && gres.stopped_on_eos && gc.is_complete(),
+                 "Grammar constraint tail must stay in allowed subset and reach terminal state");
+        PA_CHECK(gres.telemetry.forced_grammar_tokens >= 3u,
+                 "forced_grammar_tokens must count forced grammar tokens");
+
+        // Verify snapshot/restore across speculative prompt-lookup rollback
+        engine.reset_context();
+        ChoiceThenForceConstraint ctf({20, 21, 22}, 10);
+        GenerateRequest sreq;
+        sreq.prompt_tokens = {20, 21, 22, 20, 21, 22, 20, 21};
+        sreq.sampling.max_new_tokens = 10;
+        sreq.sampling.temperature = 0.0f;
+        sreq.sampling.force_loop_depth = 1;
+        sreq.sampling.enable_speculative_lookup = true;
+        sreq.sampling.speculative_draft_tokens = 3;
+        sreq.sampling.enable_repetition_watchdog = false;
+        sreq.logit_constraint = &ctf;
+        const auto sres = engine.generate(sreq);
+        bool all_allowed = !sres.generated_tokens.empty();
+        for (int32_t t : sres.generated_tokens) {
+            all_allowed = all_allowed && (t == 20 || t == 21 || t == 22);
+        }
+        PA_CHECK(all_allowed && ctf.restores > 0,
+                 "Speculative constraint decode must keep grammar-valid tokens and invoke restore()");
+    }
+
+    // 6. Greedy Prompt-Lookup Speculative Decoding BIT-FOR-BIT identical to non-speculative (L1 & L2)
+    {
+        for (int depth : {1, 2}) {
+            const std::vector<int32_t> prompt = {5, 6, 7, 8, 9, 5, 6, 7, 8, 9, 5, 6, 7, 8};
+            auto make_req = [&](bool spec) {
+                GenerateRequest r;
+                r.prompt_tokens = prompt;
+                r.sampling.max_new_tokens = 18;
+                r.sampling.temperature = 0.0f;
+                r.sampling.force_loop_depth = depth;
+                r.sampling.repetition_penalty = 1.0f;
+                r.sampling.dry_multiplier = 0.0f;
+                r.sampling.enable_repetition_watchdog = false;
+                r.sampling.enable_evc_loop = false;
+                r.sampling.dola_alpha = 0.0f;
+                r.sampling.enable_speculative_lookup = spec;
+                r.sampling.speculative_draft_tokens = 4;
+                return r;
+            };
+            engine.reset_context();
+            const auto r_nospec = engine.generate(make_req(false));
+            engine.reset_context();
+            const auto r_spec = engine.generate(make_req(true));
+            PA_CHECK(r_nospec.generated_tokens == r_spec.generated_tokens,
+                     "Greedy speculative decode must be BIT-FOR-BIT identical for L" + std::to_string(depth));
+        }
+    }
+
+    // 7. Guarded force_loop_depth = 3 runs cleanly with finite logits and zero corruption of slot 0
+    {
+        engine.reset_context();
+        const float* l1 = engine.forward_token(42, 1, true);
+        PA_CHECK(l1 != nullptr, "Canonical slot-0 reference forward_token");
+        std::vector<float> ref_l1(l1, l1 + V);
+
+        engine.reset_context();
+        const float* l3 = engine.forward_token(42, 3, true);
+        PA_CHECK(l3 != nullptr, "Guarded force_loop_depth=3 forward_token");
+        bool all_fin = true;
+        for (size_t i = 0; i < V; ++i) all_fin = all_fin && std::isfinite(l3[i]);
+        PA_CHECK(all_fin, "force_loop_depth=3 logits must be all finite");
+
+        // Verify slot 0 KV entry matches pure L1 pass (no canonical slot-0 corruption!)
+        const float *k1 = nullptr, *v1 = nullptr, *k3 = nullptr, *v3 = nullptr;
+        int64_t lp = 0;
+        int ep = 0;
+        engine.reset_context();
+        (void)engine.forward_token(42, 1, false);
+        PA_CHECK(engine.kv_ring().get_entry(1, 0, 0, k1, v1, lp, ep), "Get L1 slot-0 KV");
+        std::vector<float> k1_copy(k1, k1 + engine.kv_ring().kv_dim());
+        std::vector<float> v1_copy(v1, v1 + engine.kv_ring().kv_dim());
+
+        engine.reset_context();
+        (void)engine.forward_token(42, 3, false);
+        PA_CHECK(engine.kv_ring().get_entry(1, 0, 0, k3, v3, lp, ep), "Get L3 slot-0 KV");
+        bool slot0_exact = true;
+        for (size_t i = 0; i < k1_copy.size(); ++i) {
+            slot0_exact = slot0_exact && (k1_copy[i] == k3[i]) && (v1_copy[i] == v3[i]);
+        }
+        PA_CHECK(slot0_exact, "Guarded depth=3 must NOT corrupt canonical KV slot 0");
+    }
+
+    // 8. Sparse APC-DoLa (dola_alpha = 0.2f) triggers and produces finite valid tokens
+    {
+        engine.reset_context();
+        GenerateRequest dreq;
+        dreq.prompt_tokens = {1, 2, 3, 4, 5, 6};
+        dreq.sampling.max_new_tokens = 6;
+        dreq.sampling.temperature = 0.0f;
+        dreq.sampling.force_loop_depth = 2;
+        dreq.sampling.dola_alpha = 0.2f;
+        dreq.sampling.enable_speculative_lookup = false;
+        const auto dres = engine.generate(dreq);
+        bool valid_toks = !dres.generated_tokens.empty();
+        for (int32_t t : dres.generated_tokens) {
+            valid_toks = valid_toks && (t >= 0 && static_cast<size_t>(t) < V);
+        }
+        PA_CHECK(dres.telemetry.dola_triggers > 0 && valid_toks,
+                 "Sparse APC-DoLa must trigger (dola_triggers > 0) and emit valid tokens");
+    }
+
+    engine.unload();
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1106,11 +2329,18 @@ int main() {
     test_quant_kernels();
     test_tokenizer();
     test_engine_kv_lora_ml();
+    test_pillar_a_quant_regressions();
+    test_pillar_a_lora_regressions();
+    test_pillar_a_kv_ring_regressions();
+    test_pillar_a_neural_and_dynamic_ml_regressions();
+    test_pillar_a_engine_decoding_regressions();
 
     if (g_failures == 0) {
-        std::cout << "[PASS] All YAVER inference, SIMD, tokenizer, KV ring, LoRA, neural engine, and DynamicML tests passed.\n";
+        std::cout << "[PASS] All YAVER inference, SIMD, tokenizer, KV ring, LoRA, neural engine, and DynamicML tests passed. (Pillar A assertions: "
+                  << g_pa_assertions << ")\n";
         return 0;
     }
-    std::cerr << "[FAIL] Total failures: " << g_failures << "\n";
+    std::cerr << "[FAIL] Total failures: " << g_failures
+              << " (Pillar A assertions: " << g_pa_assertions << ")\n";
     return 1;
 }

@@ -24,18 +24,24 @@ public:
 
     // Runs an immediate bounded probe (non-blocking TCP connect, 400ms poll timeout).
     bool probe_now();
+    // Runs an immediate bounded probe with custom per-target timeout (clamped 50..5000ms).
+    bool probe_with_timeout(int timeout_ms);
+
+    static bool has_proxy_env() noexcept;
 
     bool is_online() const noexcept { return online_.load(std::memory_order_acquire); }
     int latency_ms() const noexcept { return latency_ms_.load(std::memory_order_acquire); }
     int64_t last_probe_ts() const noexcept { return last_probe_ts_.load(std::memory_order_acquire); }
+    bool via_proxy() const noexcept { return via_proxy_.load(std::memory_order_acquire); }
     std::string status_label() const;
 
 private:
-    static bool tcp_probe(const char* ipv4, uint16_t port, int timeout_ms, int& out_latency_ms) noexcept;
+    static bool tcp_probe(const char* ip_literal, uint16_t port, int timeout_ms, int& out_latency_ms) noexcept;
     void loop();
 
     std::chrono::milliseconds interval_;
     std::atomic<bool> online_{false};
+    std::atomic<bool> via_proxy_{false};
     std::atomic<int> latency_ms_{-1};
     std::atomic<int64_t> last_probe_ts_{0};
     std::atomic<bool> has_probed_{false};

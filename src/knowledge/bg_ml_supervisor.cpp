@@ -103,68 +103,68 @@ inline bool features_finite(const RerankFeatures& f) noexcept {
     return true;
 }
 
-// Evaluates candidate evolved_rerank_scales against the bounded replay buffer.
-// Combines scale-invariant pairwise logistic ranking loss with light L2 anchoring
-// toward neutral 1.0 scales so uniform rescaling cannot artificially lower loss.
+// Evaluates candidate evolved_rerank_scales against the held-out validation tail of the
+// replay buffer using direct calibrated probability Brier + BCE + unnormalized pairwise
+// ranking loss. Avoids double-sigmoid and scale-invariant variance normalization traps.
 float evaluate_scales_loss(const KnowledgeRerankerMLP& reranker,
                            const std::deque<std::pair<RerankFeatures, float>>& replay,
                            const std::array<float, 8>& scales) noexcept {
     const size_t n = replay.size();
-    if (n < 2) return 1e6f;
+    if (n < 4) return 1e6f;
 
-    std::array<float, kMaxReplayBuf> preds{};
-    std::array<float, kMaxReplayBuf> targets{};
+    // Evaluate on the most recent held-out split (up to 40% of replay, min 4 samples)
+    // so evolution measures out-of-sample generalization rather than memorized old rows.
     const size_t m = std::min(n, kMaxReplayBuf);
+    const size_t start = (m >= 10) ? (m * 3u) / 5u : 0u;
+    const size_t eval_n = m - start;
+    if (eval_n < 2) return 1e6f;
 
-    double sum = 0.0;
-    for (size_t i = 0; i < m; ++i) {
-        const float s = reranker.score(replay[i].first, &scales);
-        if (!std::isfinite(s)) return 1e6f;
-        preds[i] = s;
-        targets[i] = std::clamp(replay[i].second, 0.0f, 1.0f);
-        sum += static_cast<double>(s);
+    std::array<float, kMaxReplayBuf> probs{};
+    std::array<float, kMaxReplayBuf> logits{};
+    std::array<float, kMaxReplayBuf> targets{};
+
+    double brier = 0.0;
+    double bce = 0.0;
+    for (size_t k = 0; k < eval_n; ++k) {
+        const float p_raw = reranker.score(replay[start + k].first, &scales);
+        if (!std::isfinite(p_raw)) return 1e6f;
+        // reranker.score() ALREADY returns a probability in (0, 1) via fast_sigmoid(logit).
+        const double p = std::clamp(static_cast<double>(p_raw), 1e-5, 1.0 - 1e-5);
+        const double y = static_cast<double>(std::clamp(replay[start + k].second, 0.0f, 1.0f));
+        probs[k] = static_cast<float>(p);
+        logits[k] = static_cast<float>(std::log(p / (1.0 - p)));
+        targets[k] = static_cast<float>(y);
+
+        const double err = p - y;
+        brier += err * err;
+        bce += -(y * std::log(p) + (1.0 - y) * std::log(1.0 - p));
     }
+    brier /= static_cast<double>(eval_n);
+    bce /= static_cast<double>(eval_n);
 
-    const double mean = sum / static_cast<double>(m);
-    double var = 0.0;
-    for (size_t i = 0; i < m; ++i) {
-        const double d = static_cast<double>(preds[i]) - mean;
-        var += d * d;
-    }
-    const double inv_std = 1.0 / std::sqrt((var / static_cast<double>(m)) + 1e-4);
-
-    // Pairwise logistic ranking loss over informative pairs (target_i > target_j + 0.05)
+    // Pairwise logistic ranking loss on unnormalized recovered logits (sensitive to real margin).
     double rank_loss = 0.0;
     size_t pairs = 0;
-    for (size_t i = 0; i < m; ++i) {
-        for (size_t j = 0; j < m; ++j) {
+    for (size_t i = 0; i < eval_n; ++i) {
+        for (size_t j = 0; j < eval_n; ++j) {
             if (targets[i] > targets[j] + 0.05f) {
-                const double z_gap = (static_cast<double>(preds[i]) - static_cast<double>(preds[j])) * inv_std;
-                const double clamped_gap = std::clamp(z_gap, -16.0, 16.0);
-                rank_loss += std::log1p(std::exp(-clamped_gap));
+                const double gap = std::clamp(static_cast<double>(logits[i]) - static_cast<double>(logits[j]), -16.0, 16.0);
+                rank_loss += std::log1p(std::exp(-gap));
                 ++pairs;
             }
         }
     }
 
-    // Small calibration fallback when all replay targets are nearly identical.
-    double mse = 0.0;
-    for (size_t i = 0; i < m; ++i) {
-        const double p = 1.0 / (1.0 + std::exp(-std::clamp(static_cast<double>(preds[i]), -12.0, 12.0)));
-        const double e = p - static_cast<double>(targets[i]);
-        mse += e * e;
-    }
-    mse /= static_cast<double>(m);
-
+    // L2 anchor on evolved continuous feature scales [0..3] toward neutral 1.0.
     double l2_anchor = 0.0;
-    for (float sc : scales) {
-        const double d = static_cast<double>(sc) - 1.0;
+    for (size_t i = 0; i < 4; ++i) {
+        const double d = static_cast<double>(scales[i]) - 1.0;
         l2_anchor += d * d;
     }
-    l2_anchor /= static_cast<double>(scales.size());
+    l2_anchor /= 4.0;
 
-    const double base_loss = (pairs > 0) ? (rank_loss / static_cast<double>(pairs)) : mse;
-    return static_cast<float>(base_loss + 0.15 * mse + 0.03 * l2_anchor);
+    const double base_loss = (pairs > 0) ? (0.55 * (rank_loss / static_cast<double>(pairs)) + 0.45 * bce) : bce;
+    return static_cast<float>(base_loss + 0.25 * brier + 0.03 * l2_anchor);
 }
 
 bool write_all_fd(int fd, const char* data, size_t len) noexcept {
@@ -528,18 +528,22 @@ void BackgroundMLSupervisor::process_observation_locked(const BgMlObservation& o
 
         const bool negative_drift = (cusum_neg_ >= cusum_pos_) || ph_trip;
         if (negative_drift) {
-            state_.recommended_temp_delta = std::clamp(state_.recommended_temp_delta + 0.08f, -0.25f, 0.25f);
+            // On quality degradation, sharpen decoding (lower temperature) and increase
+            // reasoning loop bias rather than adding randomness.
+            state_.recommended_temp_delta = std::clamp(state_.recommended_temp_delta - 0.06f, -0.20f, 0.15f);
             state_.recommended_loop_bias = std::clamp(state_.recommended_loop_bias + 0.10f, -0.35f, 0.45f);
         } else {
-            state_.recommended_temp_delta = std::clamp(state_.recommended_temp_delta - 0.04f, -0.25f, 0.25f);
+            state_.recommended_temp_delta = std::clamp(state_.recommended_temp_delta + 0.02f, -0.20f, 0.15f);
             state_.recommended_loop_bias = std::clamp(state_.recommended_loop_bias - 0.05f, -0.35f, 0.45f);
         }
 
-        // Cool down detectors after adaptation so transient spikes don't re-trip indefinitely.
-        cusum_pos_ *= 0.25f;
-        cusum_neg_ *= 0.25f;
+        // Reset sequential change-point accumulators cleanly and re-anchor ph_mean_
+        // to the post-change EMA so the detector tracks the new regime properly.
+        cusum_pos_ = 0.0f;
+        cusum_neg_ = 0.0f;
         ph_cum_ = 0.0f;
         ph_min_ = 0.0f;
+        ph_mean_ = std::clamp(state_.ema_reward, 0.10f, 0.90f);
     } else {
         // Never wipe a live drift flag on a repaired NaN/Inf observation or a single low-residual step;
         // clear only when the reward stream genuinely stabilizes close to baseline.
@@ -569,7 +573,8 @@ void BackgroundMLSupervisor::learn_reference_locked(const RerankFeatures& feat, 
         return;
     }
     const float target = std::clamp(raw_target, 0.0f, 1.0f);
-    if (reranker_) reranker_->update_feedback(feat, target);
+    // Pass active evolved_rerank_scales to eliminate train/serve skew.
+    if (reranker_) reranker_->update_feedback(feat, target, 0.025f, &state_.evolved_rerank_scales);
     if (replay_buf_.size() >= kMaxReplayBuf) replay_buf_.pop_front();
     replay_buf_.emplace_back(feat, target);
 }
@@ -639,15 +644,17 @@ void BackgroundMLSupervisor::run_health_and_evolution_locked() {
         }
     }
 
-    // 3. Shadow-candidate evolutionary optimization of reranker feature scales.
+    // 3. Shadow-candidate evolutionary optimization of continuous reranker feature scales [0..3].
+    //    One-hot source indicator slots [4..7] stay anchored at 1.0f.
     if (reranker_ && replay_buf_.size() >= 6) {
+        for (size_t i = 4; i < 8; ++i) state_.evolved_rerank_scales[i] = 1.0f;
         const float cur_loss = evaluate_scales_loss(*reranker_, replay_buf_, state_.evolved_rerank_scales);
 
         if (std::isfinite(cur_loss) && cur_loss < 1e5f) {
             std::array<float, 8> cand = state_.evolved_rerank_scales;
-            const size_t num_mut = 1u + static_cast<size_t>(next_u64(rng_state_) % 3u);
+            const size_t num_mut = 1u + static_cast<size_t>(next_u64(rng_state_) % 2u);
             for (size_t k = 0; k < num_mut; ++k) {
-                const size_t idx = static_cast<size_t>(next_u64(rng_state_) % cand.size());
+                const size_t idx = static_cast<size_t>(next_u64(rng_state_) % 4u);
                 // Irwin-Hall approx-Gaussian centered at 0, scaled gently to ~[-0.09, +0.09].
                 const float g = (next_unit_float(rng_state_) + next_unit_float(rng_state_) +
                                  next_unit_float(rng_state_) - 1.5f) * 0.06f;

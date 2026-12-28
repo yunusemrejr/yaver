@@ -805,10 +805,13 @@ std::vector<KnowledgeHit> Library04K::search(std::string_view query,
     if (bg_supervisor_) {
         bg_snap = bg_supervisor_->snapshot();
     }
-    const IntentRouteResult route = QueryIntentRouter::route(
-        query,
-        semantic_.valid() ? &semantic_ : nullptr,
-        bg_snap ? &bg_snap->source_priors : nullptr);
+    IntentRouteResult local_route{};
+    const IntentRouteResult& route = opts.precomputed_route
+        ? *opts.precomputed_route
+        : (local_route = QueryIntentRouter::route(
+               query,
+               semantic_.valid() ? &semantic_ : nullptr,
+               bg_snap ? &bg_snap->source_priors : nullptr));
 
     const uint32_t N = static_cast<uint32_t>(docs_.size());
     constexpr float k1 = 1.2f;
@@ -861,12 +864,16 @@ std::vector<KnowledgeHit> Library04K::search(std::string_view query,
         }
     }
 
-    // 2. Distilled INT8 AVX2 semantic scoring.
+    // 2. Distilled INT8 AVX2 semantic scoring (reuses precomputed query unit vector if provided).
     std::vector<float> sem_scores;
     if (semantic_.valid()) {
-        std::vector<float> q_unit;
-        if (semantic_.encode_query(query, q_unit)) {
-            semantic_.score_all_docs(q_unit.data(), sem_scores);
+        if (opts.precomputed_query_unit && opts.precomputed_query_unit->size() == semantic_.sem_dim()) {
+            semantic_.score_all_docs(opts.precomputed_query_unit->data(), sem_scores);
+        } else {
+            std::vector<float> q_unit;
+            if (semantic_.encode_query(query, q_unit)) {
+                semantic_.score_all_docs(q_unit.data(), sem_scores);
+            }
         }
     }
 
@@ -965,9 +972,10 @@ std::vector<KnowledgeHit> Library04K::search(std::string_view query,
         rf.template_affinity = ((d.doc_flags & L04K_DOC_FLAG_HTML_TEMPLATE) != 0u) ? route.popup_conf : 0.0f;
         rf.intent_alignment = std::clamp(route.source_weights[d.source_kind] - 1.0f, 0.0f, 1.0f);
 
+        // route.source_weights already incorporates bg_snap->source_priors via QueryIntentRouter,
+        // so do not multiply by source_priors a second time (prevents double-weighting).
         const float rscore = reranker.score(rf, evolved_scales);
-        const float src_prior = bg_snap ? std::clamp(bg_snap->source_priors[d.source_kind], 0.5f, 1.8f) : 1.0f;
-        const float final_s = rscore * (0.85f + 0.15f * src_prior) * (0.90f + 0.10f * kw);
+        const float final_s = rscore * (0.90f + 0.10f * kw);
         scored.push_back(ScoredCand{idx, bm25, sem, rscore, final_s, rf});
     }
 

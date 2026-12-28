@@ -20,6 +20,7 @@
 #include <optional>
 #include <sstream>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace yaver::app {
@@ -212,7 +213,7 @@ bool is_instant_readonly_slash(std::string_view input) {
     if (t.empty() || t.front() != '/') return false;
     const auto [cmd_raw, arg] = split_first_word(t);
     const std::string cmd = lower_ascii(cmd_raw);
-    if (cmd == "/status" || cmd == "/kb" || cmd == "/cpu" || cmd == "/hud" || cmd == "/voice") {
+    if (cmd == "/status" || cmd == "/kb" || cmd == "/yun" || cmd == "/cpu" || cmd == "/hud" || cmd == "/voice") {
         return true;
     }
     if (cmd == "/popup") {
@@ -231,6 +232,44 @@ std::string chat_content(std::string_view text) {
         if (c == '|' && !out.empty() && out.back() == '<') out.push_back(' ');
         out.push_back(c);
     }
+    return out;
+}
+
+// Re-opens the trailing ChatML user turn so follow-ups and self-check retry nudges
+// never leave an empty <|im_start|>assistant\n<|im_end|>\n pair behind.
+std::string merge_into_open_user_turn(std::string_view prompt, std::string_view extra_user_text) {
+    std::string_view base = prompt;
+    auto rtrim = [&]() {
+        while (!base.empty() && std::isspace(static_cast<unsigned char>(base.back()))) {
+            base.remove_suffix(1);
+        }
+    };
+    rtrim();
+    constexpr std::string_view kAsstOpen = "<|im_start|>assistant";
+    constexpr std::string_view kImEnd = "<|im_end|>";
+    bool had_user_open = false;
+    if (base.size() >= kAsstOpen.size() &&
+        base.substr(base.size() - kAsstOpen.size()) == kAsstOpen) {
+        base.remove_suffix(kAsstOpen.size());
+        rtrim();
+    }
+    if (base.size() >= kImEnd.size() &&
+        base.substr(base.size() - kImEnd.size()) == kImEnd) {
+        base.remove_suffix(kImEnd.size());
+        rtrim();
+        had_user_open = true;
+    }
+    std::string out;
+    out.reserve(base.size() + extra_user_text.size() + 64);
+    out.append(base);
+    if (!had_user_open) {
+        if (!out.empty() && out.back() != '\n') out.push_back('\n');
+        out.append("<|im_start|>user\n");
+    } else if (!out.empty()) {
+        out.append("\n\n");
+    }
+    out.append(extra_user_text);
+    out.append("\n<|im_end|>\n<|im_start|>assistant\n");
     return out;
 }
 
@@ -261,22 +300,6 @@ std::string extract_fenced_html_block(std::string_view text) {
         pos = line_end + 1;
     }
     return "";
-}
-
-template <typename Cfg>
-void wire_optional_tool_deps(Cfg& cfg,
-                             knowledge::Library04K* kb,
-                             knowledge::PopupTemplateEngine* popup_templates,
-                             popup::PopupManager* popups) {
-    if constexpr (requires { cfg.kb = kb; }) {
-        cfg.kb = kb;
-    }
-    if constexpr (requires { cfg.popup_templates = popup_templates; }) {
-        cfg.popup_templates = popup_templates;
-    }
-    if constexpr (requires { cfg.popups = popups; }) {
-        cfg.popups = popups;
-    }
 }
 
 bool is_fs_mutating_tool(std::string_view name) noexcept {
@@ -520,10 +543,12 @@ bool YaverApp::init(std::string* err) {
     }
     saved_bandit_updates_ = engine_.dynamic_ml().bandit().total_updates();
 
-    // 3. Restore persisted loop mode ("auto" | "1" | "2")
+    // 3. Restore persisted loop mode ("auto" | "1" | "2" | "3" | "4")
     const std::string loop_mode = memory_->get_state("loop_mode", "auto");
     if (loop_mode == "1") force_loop_depth_.store(1, std::memory_order_release);
     else if (loop_mode == "2") force_loop_depth_.store(2, std::memory_order_release);
+    else if (loop_mode == "3") force_loop_depth_.store(3, std::memory_order_release);
+    else if (loop_mode == "4") force_loop_depth_.store(4, std::memory_order_release);
     else force_loop_depth_.store(0, std::memory_order_release);
 
     // 4. Configure Robotic English Streaming TTS (default ON)
@@ -561,12 +586,27 @@ bool YaverApp::init(std::string* err) {
     }
 
     const auto saved = bg_ml_.snapshot();
+    saved_reranker_updates_ = kb_reranker_.updates();
     saved_observations_ = saved->observations;
     saved_evolutions_ = saved->evolutions_accepted;
     saved_heals_ = saved->heals_performed;
     kb_.attach_reranker(&kb_reranker_);
     kb_.attach_bg_supervisor(&bg_ml_);
     bg_ml_.start(&kb_, &kb_reranker_, 15000);
+
+    // 6b. Initialize strictly read-only, offline-first YunLiveBridge
+    knowledge::YunBridgeConfig ycfg;
+    ycfg.workspace_root = ws_root;
+    ycfg.library04k = &kb_;
+    yun_bridge_.init(ycfg);
+
+    // 6c. Restore persisted Pillar C temporal graph & learner state (if present)
+    if (const std::string pc_raw = memory_->get_state("pillar_c_state", ""); !pc_raw.empty()) {
+        json::Value pc_json;
+        if (json::parse(pc_raw, pc_json, nullptr)) {
+            (void)pillar_c_.import_state_json(pc_json);
+        }
+    }
 
     // 7. Auto-discover and load .yvr model + sibling .ylora directory (graceful if absent)
     resolved_model_path_ = discover_model_path();
@@ -594,10 +634,13 @@ bool YaverApp::init(std::string* err) {
     tcfg.data_dir = memory_->data_dir();
     tcfg.memory = memory_.get();
     tcfg.connectivity = &connectivity_;
+    tcfg.knowledge = &kb_;
+    tcfg.yun_bridge = &yun_bridge_;
+    tcfg.popup_templates = &popup_templates_;
+    tcfg.popups = &popups_;
     tcfg.permission_cb = [this](const tools::PermissionRequest& req) {
         return handle_permission_request(req);
     };
-    wire_optional_tool_deps(tcfg, &kb_, &popup_templates_, &popups_);
     tools_ = std::make_unique<tools::ToolRuntime>(std::move(tcfg));
 
     // Prime cached sandbox/bridge counts ONCE on startup (no 120ms FS polling).
@@ -644,14 +687,25 @@ bool YaverApp::init(std::string* err) {
 void YaverApp::restore_history_to_tui() {
     if (!memory_) return;
     const auto recent = memory_->get_recent_turns(30);
+    std::deque<std::pair<std::string, std::string>> seed_pairs;
+    std::string pending_user;
     for (const auto& t : recent) {
         tui::ChatMessage msg;
         if (t.role == "user") {
             msg.role = tui::MessageRole::USER;
             msg.title = "You";
+            pending_user = t.content;
         } else if (t.role == "assistant") {
             msg.role = tui::MessageRole::ASSISTANT;
             msg.title = "YAVER";
+            if (!pending_user.empty() && !t.content.empty() &&
+                !knowledge::CognitiveController::is_repetitive_or_degenerate(t.content)) {
+                seed_pairs.emplace_back(pending_user, t.content);
+                if (seed_pairs.size() > knowledge::CognitiveController::kMaxHistoryTurns) {
+                    seed_pairs.pop_front();
+                }
+                pending_user.clear();
+            }
         } else if (t.role == "system") {
             msg.role = tui::MessageRole::SYSTEM;
             msg.title = "System";
@@ -662,6 +716,9 @@ void YaverApp::restore_history_to_tui() {
         msg.content = sanitize_for_display(t.content);
         msg.timestamp = format_duration_ts(t.ts);
         tui_.add_message(std::move(msg));
+    }
+    for (const auto& [u, a] : seed_pairs) {
+        cognitive_.seed_from_turn(u, a);
     }
 }
 
@@ -735,9 +792,7 @@ void YaverApp::refresh_telemetry(tui::MascotState mascot_state, std::string_view
 
     const int forced = force_loop_depth_.load(std::memory_order_acquire);
     t.tokens_per_sec = static_cast<float>(cached_tok_per_sec_.load(std::memory_order_acquire));
-    t.loop_pass = (forced == 2) ? 2
-                : (forced == 1) ? 1
-                : cached_active_loop_depth_.load(std::memory_order_acquire);
+    t.loop_pass = (forced > 0) ? forced : cached_active_loop_depth_.load(std::memory_order_acquire);
     t.kv_used = cached_kv_used_.load(std::memory_order_acquire);
     t.kv_cap = cached_kv_cap_.load(std::memory_order_acquire);
     t.kv_sinks = cached_kv_sinks_.load(std::memory_order_acquire);
@@ -781,6 +836,7 @@ bool YaverApp::restore_learning(const memory::LearningState& state) {
         !kb_reranker_.from_json(reranker) || !bg_ml_.from_json(supervisor)) return false;
     learning_revision_ = state.revision;
     saved_bandit_updates_ = engine_.dynamic_ml().bandit().total_updates();
+    saved_reranker_updates_ = kb_reranker_.updates();
     const auto saved = bg_ml_.snapshot();
     saved_observations_ = saved->observations;
     saved_evolutions_ = saved->evolutions_accepted;
@@ -800,6 +856,7 @@ bool YaverApp::save_learning(const memory::TurnRecord* expected, std::string_vie
     if (!memory_->save_learning_state(state, expected, metadata)) return false;
     ++learning_revision_;
     saved_bandit_updates_ = engine_.dynamic_ml().bandit().total_updates();
+    saved_reranker_updates_ = kb_reranker_.updates();
     saved_observations_ = saved->observations;
     saved_evolutions_ = saved->evolutions_accepted;
     saved_heals_ = saved->heals_performed;
@@ -839,16 +896,22 @@ void YaverApp::shutdown() {
     const auto bg = bg_ml_.snapshot();
     if (memory_ && initialized_.load() &&
         (saved_bandit_updates_ != engine_.dynamic_ml().bandit().total_updates() ||
+         saved_reranker_updates_ != kb_reranker_.updates() ||
          saved_observations_ != bg->observations || saved_evolutions_ != bg->evolutions_accepted ||
          saved_heals_ != bg->heals_performed) && !save_learning()) {
         std::cerr << "[YAVER] Could not checkpoint learning state: " << memory_->last_error() << '\n';
     }
+    yun_bridge_.shutdown();
     popups_.close_all();
 
     tui_.stop();
     if (memory_) {
         if (engine_.is_ready()) {
             memory_->set_kv_cursor(engine_.kv_ring().total_pushed(0, 0));
+        }
+        const json::Value pc_state = pillar_c_.export_state_json();
+        if (pc_state.is_object()) {
+            (void)memory_->set_state("pillar_c_state", json::dump(pc_state));
         }
         memory_->checkpoint();
     }
@@ -865,6 +928,7 @@ std::string YaverApp::run_self_check() {
     }
     const auto docs = memory_ ? memory_->doc_list() : std::vector<std::string>{};
     const auto kb_st = kb_.stats();
+    const auto ys = yun_bridge_.status();
     const auto bg_snap = bg_ml_.snapshot();
     const bool bwrap = tools_ ? tools_->is_bwrap_available() : false;
     const auto tts_st = tts_.stats();
@@ -885,6 +949,16 @@ std::string YaverApp::run_self_check() {
         << ", comp=" << kb_st.file_bytes << "B"
         << ", ratio=" << std::fixed << std::setprecision(2) << kb_st.compression_ratio << "x"
         << ", semantic_ml=" << (kb_st.has_semantic_ml ? "yes" : "no") << ")\n"
+        << "  yun_bridge:   " << (ys.initialized ? "OK" : "UNINIT")
+        << " (ro=" << (ys.strictly_read_only ? "yes" : "NO")
+        << ", offline-first=yes"
+        << ", yc_ep=" << ys.yuncontext_episodes
+        << ", yc_card=" << ys.yuncontext_cards
+        << ", notes=" << ys.yunusnotes_docs
+        << ", skills=" << ys.yunskills_docs
+        << ", comp=" << ys.yuncomponents_docs
+        << ", wiki=" << (ys.has_yunwiki_cli ? "yes" : "no") << ")\n"
+        << "  pillar_c:     " << pillar_c_.status_summary() << "\n"
         << "  bg_ml:        " << (bg_ml_.is_running() ? "RUNNING" : "STOPPED")
         << " (ticks=" << (bg_snap ? bg_snap->ticks : 0)
         << ", obs=" << (bg_snap ? bg_snap->observations : 0)
@@ -1093,6 +1167,8 @@ int YaverApp::run_interactive_tui() {
         return 1;
     }
 
+    popups_.warm_standby();
+
     auto last_heartbeat = std::chrono::steady_clock::now();
     bool prev_voice_speaking = tts_.is_speaking();
     bool prev_busy = busy_.load(std::memory_order_acquire);
@@ -1132,7 +1208,7 @@ int YaverApp::run_interactive_tui() {
             if (cur_voice_speaking) {
                 m = tui::MascotState::SPEAKING;
             } else if (cur_busy) {
-                m = (force_loop_depth_.load(std::memory_order_acquire) == 2)
+                m = (force_loop_depth_.load(std::memory_order_acquire) >= 2)
                         ? tui::MascotState::LOOPING_L2
                         : tui::MascotState::THINKING;
             } else if (prev_sticky_active) {
@@ -1281,6 +1357,8 @@ std::string YaverApp::handle_slash_command(std::string_view raw) {
         reply = cmd_cpu(arg);
     } else if (cmd == "/kb") {
         reply = cmd_kb(arg);
+    } else if (cmd == "/yun") {
+        reply = cmd_yun(arg);
     } else if (cmd == "/popup") {
         reply = cmd_popup(arg);
     } else if (cmd == "/lora") {
@@ -1340,10 +1418,12 @@ std::string YaverApp::cmd_help() const {
         "YAVER Commands (single continuous entity — no new/switch session):\n"
         "  /help                                  Show this command list\n"
         "  /voice [on|off|status]                 Control robotic English streaming TTS\n"
-        "  /loop [auto|1|2]                       Control Looped Latent Core depth\n"
+        "  /loop [auto|1|2|3|4]                   Control Looped Latent Core depth\n"
         "  /cpu [eco|balanced|turbo|status]       Set CPU threading profile\n"
         "  /kb [stats|search <q>|read <id>|\n"
         "       templates [q]]                    Query offline library04Kn0wledge\n"
+        "  /yun [status|search [--online] [src] q|\n"
+        "        read <src> <ref>]                Read-only unified yun* lookup\n"
         "  /popup [list|open <tpl>|patch <id> <t>|\n"
         "          close <id>|closeall]           Manage ephemeral HTML tool popups\n"
         "  /lora list|auto|set <name> <w>|\n"
@@ -1361,7 +1441,7 @@ std::string YaverApp::cmd_help() const {
         "  /hud                                   Toggle right-hand HUD rail\n"
         "  /quit | /exit                          Flush memory & exit cleanly\n"
         "While busy: typing steers the live turn via KV-preserving merge; instant\n"
-        "commands (/status, /kb, /popup list, /cpu, /hud, /voice) run immediately.\n"
+        "commands (/status, /kb, /yun, /popup list, /cpu, /hud, /voice) run immediately.\n"
         "Type stop to interrupt, or /quit to exit. Retry other commands after the reply.\n"
         "Keys: Ctrl+Q quit · Ctrl+C interrupt · Tab autocomplete · Up/Down history · PgUp/PgDn scroll";
 }
@@ -1400,17 +1480,15 @@ std::string YaverApp::cmd_loop(std::string_view arg) {
         if (memory_) memory_->set_state("loop_mode", "auto");
         return "Loop depth set to auto (NeuralEngine + ChaosDetector).";
     }
-    if (sub == "1") {
-        force_loop_depth_.store(1, std::memory_order_release);
-        if (memory_) memory_->set_state("loop_mode", "1");
-        return "Loop depth forced to L1 (single pass).";
+    if (sub == "1" || sub == "2" || sub == "3" || sub == "4") {
+        const int depth = sub[0] - '0';
+        force_loop_depth_.store(depth, std::memory_order_release);
+        if (memory_) memory_->set_state("loop_mode", sub);
+        if (depth == 1) return "Loop depth forced to L1 (single pass).";
+        if (depth == 2) return "Loop depth forced to L2 (double recurrent pass).";
+        return "Loop depth forced to L" + sub + " (" + sub + " recurrent passes).";
     }
-    if (sub == "2") {
-        force_loop_depth_.store(2, std::memory_order_release);
-        if (memory_) memory_->set_state("loop_mode", "2");
-        return "Loop depth forced to L2 (double recurrent pass).";
-    }
-    return "Usage: /loop auto|1|2";
+    return "Usage: /loop auto|1|2|3|4";
 }
 
 std::string YaverApp::cmd_cpu(std::string_view arg) {
@@ -1514,6 +1592,114 @@ std::string YaverApp::cmd_kb(std::string_view arg) {
     return "Usage: /kb [stats|search <query>|read <doc_id>|templates [query]]";
 }
 
+std::string YaverApp::cmd_yun(std::string_view arg) {
+    const auto [sub_raw, rest] = split_first_word(arg);
+    const std::string sub = lower_ascii(sub_raw);
+
+    if (sub.empty() || sub == "status") {
+        const auto ys = yun_bridge_.status();
+        std::ostringstream oss;
+        oss << "YunLiveBridge (read-only=" << (ys.strictly_read_only ? "yes" : "NO")
+            << ", offline-first=yes):\n"
+            << "  initialized:    " << (ys.initialized ? "yes" : "no") << "\n"
+            << "  library04k:     " << (ys.has_library04k ? "yes" : "no") << "\n"
+            << "  yuncontext:     episodes=" << ys.yuncontext_episodes
+            << " (index=" << (ys.has_yuncontext_index ? "yes" : "no") << ")"
+            << ", cards=" << ys.yuncontext_cards
+            << " (lib=" << (ys.has_yuncontext_library ? "yes" : "no")
+            << ", zstd=" << (ys.has_zstd_runtime ? "yes" : "no") << ")\n"
+            << "  yunusnotes:     " << ys.yunusnotes_docs
+            << " docs (" << (ys.has_yunusnotes ? "yes" : "no") << ")\n"
+            << "  yunskills:      " << ys.yunskills_docs
+            << " docs (" << (ys.has_yunskills_live ? "yes" : "no") << ")\n"
+            << "  yuncomponents:  " << ys.yuncomponents_docs
+            << " docs (" << (ys.has_yuncomponents_live ? "yes" : "no") << ")\n"
+            << "  yunwiki CLI:    " << (ys.has_yunwiki_cli ? "yes" : "no") << "\n"
+            << "  queries:        " << ys.total_queries
+            << " (last=" << std::fixed << std::setprecision(1) << ys.last_query_ms << " ms)";
+        return oss.str();
+    }
+
+    if (sub == "search") {
+        std::string cursor = rest;
+        bool want_online = false;
+        knowledge::UnifiedSearchOptions opts;
+        opts.top_k = 8;
+
+        auto [tok, tail] = split_first_word(cursor);
+        if (lower_ascii(tok) == "--online") {
+            want_online = true;
+            cursor = tail;
+            std::tie(tok, tail) = split_first_word(cursor);
+        }
+
+        const bool online_now = connectivity_.is_online();
+        opts.is_online = online_now;
+        opts.allow_online_cli = want_online && online_now;
+
+        knowledge::YunSource src_filter = knowledge::YunSource::LIBRARY04K;
+        if (!tok.empty() && knowledge::parse_yun_source(tok, src_filter)) {
+            opts.source_filter = static_cast<int>(src_filter);
+            cursor = tail;
+            if (src_filter == knowledge::YunSource::YUNWIKI_LIVE) {
+                opts.include_yunwiki_cli = true;
+            }
+        }
+        if (opts.allow_online_cli) {
+            opts.include_yunwiki_cli = true;
+        }
+
+        const std::string query = trim(cursor);
+        if (query.empty()) {
+            return "Usage: /yun search [--online] [library04k|yuncontext|yuncontext-card|yunusnotes|yunwiki|yuncomponents|yunskills] <query>";
+        }
+
+        const auto hits = yun_bridge_.search(query, opts);
+        std::ostringstream oss;
+        if (want_online && !online_now) {
+            oss << "[Offline: --online ignored; ran read-only offline search]\n";
+        }
+        if (hits.empty()) {
+            oss << "No yun* hits for: " << query;
+            return oss.str();
+        }
+        oss << "Unified yun* hits (" << hits.size() << ", "
+            << (opts.allow_online_cli ? "online-cli" : "offline read-only") << "):\n";
+        for (const auto& h : hits) {
+            oss << "  [" << h.source_label << "] " << h.id
+                << " (" << std::fixed << std::setprecision(3) << h.final_score << ") — "
+                << sanitize_for_display(h.title) << "\n";
+            if (!h.metadata.empty()) {
+                oss << "    meta: " << sanitize_for_display(truncate_preview(h.metadata, 180)) << "\n";
+            }
+            if (!h.snippet.empty()) {
+                oss << "    " << truncate_preview(sanitize_for_display(h.snippet), 220) << "\n";
+            }
+        }
+        return oss.str();
+    }
+
+    if (sub == "read") {
+        const auto [src_tok, ref_raw] = split_first_word(rest);
+        const std::string ref = trim(ref_raw);
+        knowledge::YunSource src = knowledge::YunSource::LIBRARY04K;
+        if (src_tok.empty() || ref.empty() || !knowledge::parse_yun_source(src_tok, src)) {
+            return "Usage: /yun read <library04k|yuncontext|yuncontext-card|yunusnotes|yunwiki|yuncomponents|yunskills> <ref>";
+        }
+        std::string content;
+        if (!yun_bridge_.read_item(src, ref, content, 8192, false)) {
+            return std::string("Item not found (read-only offline) in ") +
+                   knowledge::yun_source_name(src) + ": " + ref;
+        }
+        std::ostringstream oss;
+        oss << "[" << knowledge::yun_source_name(src) << "] " << ref << "\n"
+            << truncate_preview(sanitize_for_display(content), 8192);
+        return oss.str();
+    }
+
+    return "Usage: /yun [status|search [--online] [source] <query>|read <source> <ref>]";
+}
+
 std::string YaverApp::cmd_popup(std::string_view arg) {
     const auto [sub_raw, rest] = split_first_word(arg);
     const std::string sub = lower_ascii(sub_raw);
@@ -1539,7 +1725,7 @@ std::string YaverApp::cmd_popup(std::string_view arg) {
         if (rest.empty()) return "Usage: /popup open <template_id>";
         knowledge::PopupRenderPlan plan;
         if (!popup_templates_.get_curated_template(rest, plan)) {
-            plan = popup_templates_.plan_popup(rest, kb_.is_loaded() ? &kb_ : nullptr);
+            plan = popup_templates_.plan_popup(rest, kb_.is_loaded() ? &kb_ : nullptr, &yun_bridge_);
         }
         if (!plan.matched) {
             return "No popup template matched: " + rest;
@@ -1568,7 +1754,13 @@ std::string YaverApp::cmd_popup(std::string_view arg) {
         if (!popups_.patch_popup_js(static_cast<uint64_t>(id_int), js, &err)) {
             return "Failed to patch popup #" + id_str + ": " + err;
         }
-        return "⚡ Live-patched popup #" + id_str + ".";
+        std::string msg = "⚡ Live-patched popup #" + id_str + ".";
+        const uint64_t pid = static_cast<uint64_t>(id_int);
+        const std::string eval_res = popups_.last_eval_result(pid);
+        const std::string js_err = popups_.last_js_error(pid);
+        if (!eval_res.empty()) msg += " [result: " + sanitize_for_display(truncate_preview(eval_res, 200)) + "]";
+        if (!js_err.empty()) msg += " [js_error: " + sanitize_for_display(truncate_preview(js_err, 200)) + "]";
+        return msg;
     }
     if (sub == "close") {
         int id_int = 0;
@@ -1714,7 +1906,16 @@ std::string YaverApp::cmd_feedback(std::string_view arg) {
         const auto rf = knowledge::RerankFeatures::from_array(ref);
         bg_ml_.rate_reference(static_cast<int>(source_kind), rf, helpful);
     } else {
-        engine_.dynamic_ml().bandit().update(static_cast<int>(arm), features, helpful ? 1.0f : -1.0f);
+        const bool already_updated = meta.get_bool("routing_updated", false);
+        const float old_reward = static_cast<float>(meta.get_double("routing_initial_reward", 0.0));
+        const float new_reward = helpful ? 1.0f : -1.0f;
+        if (already_updated) {
+            engine_.dynamic_ml().bandit().adjust_reward(static_cast<int>(arm), features, old_reward, new_reward);
+        } else {
+            engine_.dynamic_ml().bandit().update(static_cast<int>(arm), features, new_reward);
+        }
+        meta["routing_updated"] = true;
+        meta["routing_initial_reward"] = static_cast<double>(new_reward);
     }
     if (!save_learning(&turn, json::dump(meta))) {
         (void)restore_learning(previous);
@@ -1930,6 +2131,7 @@ std::string YaverApp::cmd_status() const {
     const bool is_busy = busy_.load(std::memory_order_acquire);
     const int forced = force_loop_depth_.load(std::memory_order_acquire);
     const auto kb_st = kb_.stats();
+    const auto ys = yun_bridge_.status();
     const auto bg_snap = bg_ml_.snapshot();
     const uint32_t sf = sandbox_files_.load(std::memory_order_acquire);
     const uint32_t bf = bridged_files_.load(std::memory_order_acquire);
@@ -1969,6 +2171,13 @@ std::string YaverApp::cmd_status() const {
         << " (docs=" << kb_st.doc_count
         << ", ratio=" << std::fixed << std::setprecision(2) << kb_st.compression_ratio << "x"
         << ", sem=" << (kb_st.has_semantic_ml ? "AVX2" : "BM25F") << ")\n"
+        << "  yun_bridge:    " << (ys.initialized ? "OK" : "UNINIT")
+        << " (ro=" << (ys.strictly_read_only ? "yes" : "NO")
+        << ", yc=" << ys.yuncontext_episodes << "/" << ys.yuncontext_cards
+        << ", notes=" << ys.yunusnotes_docs
+        << ", skills=" << ys.yunskills_docs
+        << ", comp=" << ys.yuncomponents_docs
+        << ", wiki=" << (ys.has_yunwiki_cli ? "yes" : "no") << ")\n"
         << "  bg_ml:         " << (bg_ml_.is_running() ? "running" : "stopped")
         << " (ticks=" << (bg_snap ? bg_snap->ticks : 0)
         << ", obs=" << (bg_snap ? bg_snap->observations : 0)
@@ -2007,8 +2216,31 @@ std::string YaverApp::build_system_prompt() const {
 
 void YaverApp::maybe_open_assisted_popup(std::string_view active_user_text,
                                          std::string_view assistant_output,
-                                         bool wants_file_save) {
+                                         bool wants_file_save,
+                                         bool prefer_report_popup) {
     if (wants_file_save) return;
+
+    if (prefer_report_popup && !trim(assistant_output).empty()) {
+        const std::string title = truncate_preview(trim(active_user_text), 64);
+        const std::string html = knowledge::PopupTemplateEngine::build_report_popup_html(
+            title, assistant_output, "YAVER Interactive View");
+        std::string perr;
+        const uint64_t id = popups_.open_popup(title, html, 920, 660, "report_view", &perr);
+        if (id != 0) {
+            if (memory_) {
+                (void)memory_->record_popup_history(title, "report_view", active_user_text, html, "");
+            }
+            tui_.add_message({tui::MessageRole::SYSTEM, "Ephemeral Popup",
+                              "Opened interactive report popup #" + std::to_string(id) + ": " + title +
+                              " (no files written to disk; saved to Jarvis popup history).",
+                              {}, false, now_hhmm()});
+            return;
+        }
+        tui_.add_message({tui::MessageRole::SYSTEM, "Ephemeral Popup",
+                          "Could not open report popup: " + (perr.empty() ? "display unavailable" : perr),
+                          {}, false, now_hhmm()});
+        return;
+    }
 
     const std::string fenced_html = extract_fenced_html_block(assistant_output);
     if (!fenced_html.empty()) {
@@ -2039,7 +2271,7 @@ void YaverApp::maybe_open_assisted_popup(std::string_view active_user_text,
         return;
     }
 
-    const auto plan = popup_templates_.plan_popup(active_user_text, kb_.is_loaded() ? &kb_ : nullptr);
+    const auto plan = popup_templates_.plan_popup(active_user_text, kb_.is_loaded() ? &kb_ : nullptr, &yun_bridge_);
     if (!plan.matched) return;
 
     std::string perr;
@@ -2110,6 +2342,10 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         }
         if (pending_personal_queries_.size() == 4) pending_personal_queries_.pop_front();
         pending_personal_queries_.push_back(active_user_text);
+        knowledge::TurnPlan personal_plan;
+        personal_plan.original_query = active_user_text;
+        personal_plan.rewritten_query = active_user_text;
+        cognitive_.record_turn(personal_plan, personal);
         refresh_telemetry(tui::MascotState::IDLE, "READY");
         return reply;
     }
@@ -2119,10 +2355,78 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
                           "Could not refresh learning. Using the last loaded settings.", {}, false, now_hhmm()});
     }
     const auto bg_snap = bg_ml_.snapshot();
-    const auto initial_route = knowledge::QueryIntentRouter::route(
+
+    knowledge::ActivePopupState active_popup;
+    const uint64_t latest_popup_id = popups_.latest_open_id();
+    if (latest_popup_id != 0) {
+        const auto open_popups = popups_.list_open();
+        for (const auto& p : open_popups) {
+            if (p.id == latest_popup_id) {
+                active_popup.id = p.id;
+                active_popup.template_id = p.template_id;
+                active_popup.title = p.title;
+                break;
+            }
+        }
+    }
+
+    const auto plan = cognitive_.plan_turn(
         active_user_text,
+        connectivity_.is_online(),
+        active_popup,
         kb_.is_loaded() ? &kb_.semantic_encoder() : nullptr,
         bg_snap ? &bg_snap->source_priors : nullptr);
+    const auto& initial_route = plan.intent_route;
+
+    // Fast-Path A: Verified deterministic math/unit/base conversion
+    if (plan.has_direct_answer && !has_live_followup_.load(std::memory_order_acquire)) {
+        tui::ChatMessage answer;
+        answer.role = tui::MessageRole::ASSISTANT;
+        answer.title = "YAVER";
+        answer.content = plan.direct_answer;
+        answer.timestamp = now_hhmm();
+        tui_.add_message(std::move(answer));
+        if (tts_.is_enabled()) {
+            tts_.feed_token(plan.direct_answer);
+            tts_.flush();
+        }
+        (void)memory_->record_turn_and_persist("assistant", plan.direct_answer, "", R"({"direct_math":true})");
+        cognitive_.record_turn(plan, plan.direct_answer);
+        refresh_telemetry(tui::MascotState::IDLE, "READY");
+        if (interactive_.load(std::memory_order_acquire)) tui_.wake();
+        return plan.direct_answer;
+    }
+
+    // Fast-Path B: Normal follow-up live patch for the currently active popup
+    if (plan.wants_popup_patch && active_popup.id != 0 && !has_live_followup_.load(std::memory_order_acquire)) {
+        const std::string js = knowledge::PopupTemplateEngine::build_eval_js_patch(active_user_text);
+        std::string perr;
+        if (!js.empty() && popups_.patch_popup_js(active_popup.id, js, &perr)) {
+            std::string reply = "Updated popup #" + std::to_string(active_popup.id);
+            if (!active_popup.title.empty()) reply += " (" + active_popup.title + ")";
+            reply += ".";
+            const std::string eval_res = popups_.last_eval_result(active_popup.id);
+            if (!eval_res.empty()) {
+                reply += " [" + sanitize_for_display(truncate_preview(eval_res, 200)) + "]";
+            }
+            tui::ChatMessage answer;
+            answer.role = tui::MessageRole::ASSISTANT;
+            answer.title = "YAVER";
+            answer.content = reply;
+            answer.timestamp = now_hhmm();
+            tui_.add_message(std::move(answer));
+            if (tts_.is_enabled()) {
+                tts_.feed_token(reply);
+                tts_.flush();
+            }
+            (void)memory_->record_turn_and_persist("assistant", reply, "", R"({"popup_patch":true})");
+            cognitive_.record_turn(plan, reply, "popup_update",
+                                   "live patched popup #" + std::to_string(active_popup.id), false);
+            refresh_telemetry(tui::MascotState::IDLE, "READY");
+            if (interactive_.load(std::memory_order_acquire)) tui_.wake();
+            return reply;
+        }
+    }
 
     // Graceful no-weights informational mode (still supports popup auto-assist & bg_ml!)
     if (!engine_.is_ready()) {
@@ -2133,7 +2437,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             "./models/, ~/.local/share/yaver/models/.\n"
             "Your turn was saved to continuous memory (lifetime turns: " +
             std::to_string(memory_ ? memory_->lifetime_turns() : 0) +
-            "). All slash commands (/kb, /popup, /cpu, /docs, /memory, /sandbox, /bridge, /voice, /net, /status) are active.";
+            "). All slash commands (/kb, /yun, /popup, /cpu, /docs, /memory, /sandbox, /bridge, /voice, /net, /status) are active.";
 
         tui::ChatMessage amsg;
         amsg.role = tui::MessageRole::ASSISTANT;
@@ -2142,24 +2446,89 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         amsg.timestamp = now_hhmm();
         tui_.add_message(std::move(amsg));
 
-        if (initial_route.wants_popup_tool) {
-            maybe_open_assisted_popup(active_user_text, info, initial_route.wants_file_save);
+        bool popup_opened_nw = false;
+        if (plan.wants_popup_open && !plan.cancel_popup) {
+            const size_t before_cnt = popups_.open_count();
+            maybe_open_assisted_popup(active_user_text, info, initial_route.wants_file_save,
+                                      plan.wants_report_popup);
+            popup_opened_nw = popups_.open_count() > before_cnt;
         }
 
         if (memory_) {
-            memory_->record_turn_and_persist("assistant", info, "", "{\"no_weights\":true}");
-            memory_->checkpoint();
+            memory_->record_turn_and_persist("assistant", info, "", R"({"no_weights":true})");
         }
+        cognitive_.record_turn(plan, info, "", "", popup_opened_nw);
 
         refresh_telemetry(tui::MascotState::IDLE, "NO WEIGHTS");
         if (interactive_.load(std::memory_order_acquire)) tui_.wake();
         return info;
     }
 
+    // Compositional Pillar C planning (lazy, flat RSS): pre-prefill LoRA weights,
+    // verified native CAS/ODE/CSP/LP/teaching bypass, and temporal-graph follow-up analysis.
+    cognition::PillarCTurnContext pc_ctx = pillar_c_.analyze_and_prepare_turn(
+        active_user_text,
+        kb_.is_loaded() ? &kb_.semantic_encoder() : nullptr,
+        connectivity_.is_online());
+    if (pc_ctx.deterministic_bypass_ready && !pc_ctx.direct_response.empty() &&
+        !plan.proactive_web_search && !plan.proactive_computer_search &&
+        !has_live_followup_.load(std::memory_order_acquire)) {
+        const std::string direct = pc_ctx.direct_response;
+        tui::ChatMessage amsg;
+        amsg.role = tui::MessageRole::ASSISTANT;
+        amsg.title = "YAVER · Verified Compute";
+        amsg.content = sanitize_for_display(direct);
+        amsg.timestamp = now_hhmm();
+        tui_.add_message(std::move(amsg));
+        bool opened_art = false;
+        if (!plan.cancel_popup) {
+            for (const auto& art : pc_ctx.generated_artifacts) {
+                if (art.verified && !art.text_payload.empty() &&
+                    (art.mime_type == "text/html" || art.mime_type == "image/svg+xml")) {
+                    const std::string raw_html = (art.mime_type == "image/svg+xml")
+                        ? knowledge::PopupTemplateEngine::build_report_popup_html(
+                              art.title.empty() ? "YAVER Visual" : art.title, art.text_payload, "")
+                        : knowledge::PopupTemplateEngine::harden_ephemeral_html(
+                              art.text_payload, art.title.empty() ? "YAVER Studio" : art.title);
+                    std::string perr;
+                    if (popups_.open_popup(art.title.empty() ? "YAVER Artifact" : art.title,
+                                           raw_html, 920, 660, "pillar_c_artifact", &perr) != 0) {
+                        opened_art = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (tts_.is_enabled()) {
+            tts_.feed_token(direct);
+            tts_.flush();
+        }
+        if (memory_) {
+            (void)memory_->record_turn_and_persist("assistant", direct, "", R"({"pillar_c_verified":true})");
+        }
+        cognitive_.record_turn(plan, direct, "pillar_c_compute", truncate_preview(direct, 180), opened_art);
+        (void)pillar_c_.record_turn_commit(pc_ctx.dag, pc_ctx.generated_artifacts,
+                                           engine_.is_ready() ? engine_.kv_ring().total_pushed(0, 0) : 0,
+                                           "pillar_c_verified");
+        refresh_telemetry(tui::MascotState::IDLE, "READY");
+        if (interactive_.load(std::memory_order_acquire)) tui_.wake();
+        return direct;
+    }
+
     const bool cold = engine_.kv_ring().total_pushed(0, 0) == 0;
-    const auto recall = memory_->build_recall_context(active_user_text, embedding, cold ? 1000 : 480,
+    const std::string& recall_query = plan.rewritten_query.empty() ? active_user_text : plan.rewritten_query;
+    std::vector<float> rw_emb_owned;
+    const std::vector<float>& rw_emb = (recall_query == active_user_text)
+        ? embedding
+        : (rw_emb_owned = memory_embedding(recall_query));
+    const auto recall = memory_->build_recall_context(recall_query, rw_emb, cold ? 1000 : 480,
                                                        user_id, cold);
     std::vector<knowledge::KnowledgeHit> references;
+    std::vector<knowledge::UnifiedKnowledgeHit> unified_hits;
+    std::unordered_set<std::string> seen_tool_sigs;
+    json::Value tool_log = json::Value::make_array();
+    std::string last_tool_name;
+    std::string last_tool_summary;
     std::string context;
     if (!cold) {
         for (const auto& q : pending_personal_queries_) {
@@ -2168,34 +2537,160 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         }
     }
     if (!recall.empty()) context += recall + "\n";
-    if (kb_.is_loaded() && (initial_route.needs_knowledge || initial_route.wants_popup_tool)) {
-        const bool complex = initial_route.wants_popup_tool || initial_route.complexity_score > 0.55f;
-        context += kb_.build_context_injection(active_user_text, complex ? 1000 : 550,
-                                               complex ? 3 : 2, &references);
+
+    const bool complex = plan.wants_popup_open || initial_route.complexity_score > 0.55f;
+    if (plan.proactive_yun_lookup) {
+        auto yopts = plan.yun_opts;
+        yopts.is_online = connectivity_.is_online();
+        yopts.allow_online_cli = false; // strictly offline-first by default
+        const std::string yctx = yun_bridge_.build_unified_context(
+            recall_query, yopts, complex ? 1200 : 750, &unified_hits);
+        if (!yctx.empty()) {
+            context += yctx + "\n";
+        }
+        const auto kp = pillar_c_.query_offline_knowledge(recall_query, 3);
+        if (!kp.formatted_context.empty() && context.size() < 2200) {
+            context += truncate_preview(kp.formatted_context, 480) + "\n";
+        }
+        if (kb_.is_loaded()) {
+            knowledge::SearchOptions so;
+            so.top_k = complex ? 3 : 2;
+            so.source_filter = initial_route.preferred_source;
+            so.precomputed_route = &initial_route;
+            so.precomputed_query_unit = rw_emb.empty() ? nullptr : &rw_emb;
+            references = kb_.search(recall_query, so);
+        }
     }
+
+    auto is_pure_lookup_request = [&](std::string_view q) -> bool {
+        const std::string ql = lower_ascii(q);
+        for (std::string_view deep : {"explain", "why", "how does", "compare", "summarize", "write",
+                                      "edit", "fix", "refactor", "implement", "design", "popup", "chart",
+                                      "acikla", "neden", "duzelt", "yaz"}) {
+            if (ql.find(deep) != std::string::npos) return false;
+        }
+        return true;
+    };
+
+    if (plan.proactive_web_search && connectivity_.is_online() && tools_) {
+        const std::string wq = plan.web_query.empty() ? recall_query : plan.web_query;
+        json::Value wargs = json::Value::make_object();
+        wargs["query"] = wq;
+        wargs["max_results"] = 5;
+        seen_tool_sigs.insert(knowledge::CognitiveController::canonical_tool_signature("web_search", wargs));
+        const tools::ToolResult tr = tools_->execute("web_search", wargs);
+        tui::ChatMessage rmsg;
+        rmsg.role = tui::MessageRole::TOOL_RESPONSE;
+        rmsg.title = std::string("Tool Result · web_search") + (tr.ok ? " [OK]" : " [ERR]");
+        rmsg.content = sanitize_for_display(truncate_preview(tr.output, 2048));
+        rmsg.timestamp = now_hhmm();
+        tui_.add_message(std::move(rmsg));
+        json::Value entry = json::Value::make_object();
+        entry["name"] = "web_search";
+        entry["ok"] = tr.ok;
+        entry["proactive"] = true;
+        tool_log.push_back(std::move(entry));
+        last_tool_name = "web_search";
+        last_tool_summary = truncate_preview(tr.output, 240);
+        if (tr.ok && !tr.output.empty()) {
+            if (is_pure_lookup_request(active_user_text) && !plan.wants_popup_open) {
+                const std::string direct = "Web search results for \"" + wq + "\":\n" +
+                                           truncate_preview(tr.output, 2400);
+                tui::ChatMessage amsg;
+                amsg.role = tui::MessageRole::ASSISTANT;
+                amsg.title = "YAVER · Web Search";
+                amsg.content = sanitize_for_display(direct);
+                amsg.timestamp = now_hhmm();
+                tui_.add_message(std::move(amsg));
+                if (memory_) {
+                    (void)memory_->record_turn_and_persist("assistant", direct, json::dump(tool_log),
+                                                           "{\"proactive_web_search\":true}");
+                }
+                cognitive_.record_turn(plan, direct, "web_search", last_tool_summary, false);
+                refresh_telemetry(tui::MascotState::IDLE, "READY");
+                if (interactive_.load(std::memory_order_acquire)) tui_.wake();
+                return direct;
+            }
+            context += "[Completed Web Search Evidence — ALREADY EXECUTED; synthesize directly without repeating web_search]\n" +
+                       truncate_preview(tr.output, 1200) + "\n";
+        }
+    }
+
+    if (plan.proactive_computer_search && tools_) {
+        const std::string cq = plan.computer_query.empty() ? recall_query : plan.computer_query;
+        json::Value cargs = json::Value::make_object();
+        cargs["query"] = cq;
+        cargs["max_results"] = 10;
+        seen_tool_sigs.insert(knowledge::CognitiveController::canonical_tool_signature("computer_search", cargs));
+        const tools::ToolResult tr = tools_->execute("computer_search", cargs);
+        tui::ChatMessage rmsg;
+        rmsg.role = tui::MessageRole::TOOL_RESPONSE;
+        rmsg.title = std::string("Tool Result · computer_search") + (tr.ok ? " [OK]" : " [ERR]");
+        rmsg.content = sanitize_for_display(truncate_preview(tr.output, 2048));
+        rmsg.timestamp = now_hhmm();
+        tui_.add_message(std::move(rmsg));
+        json::Value entry = json::Value::make_object();
+        entry["name"] = "computer_search";
+        entry["ok"] = tr.ok;
+        entry["proactive"] = true;
+        tool_log.push_back(std::move(entry));
+        last_tool_name = "computer_search";
+        last_tool_summary = truncate_preview(tr.output, 240);
+        if (tr.ok && !tr.output.empty()) {
+            if (is_pure_lookup_request(active_user_text) && !plan.wants_popup_open) {
+                const std::string direct = "Computer search results for \"" + cq + "\":\n" +
+                                           truncate_preview(tr.output, 2400);
+                tui::ChatMessage amsg;
+                amsg.role = tui::MessageRole::ASSISTANT;
+                amsg.title = "YAVER · Computer Search";
+                amsg.content = sanitize_for_display(direct);
+                amsg.timestamp = now_hhmm();
+                tui_.add_message(std::move(amsg));
+                if (memory_) {
+                    (void)memory_->record_turn_and_persist("assistant", direct, json::dump(tool_log),
+                                                           "{\"proactive_computer_search\":true}");
+                }
+                cognitive_.record_turn(plan, direct, "computer_search", last_tool_summary, false);
+                refresh_telemetry(tui::MascotState::IDLE, "READY");
+                if (interactive_.load(std::memory_order_acquire)) tui_.wake();
+                return direct;
+            }
+            context += "[Completed Local Computer Search — ALREADY EXECUTED; answer directly from these real paths/lines]\n" +
+                       truncate_preview(tr.output, 1200) + "\n";
+        }
+    }
+
     std::string hop_prompt = cold ? "<|im_start|>system\n" + build_system_prompt() + "<|im_end|>\n"
                                   : (engine_.needs_turn_delimiter() ? "<|im_end|>\n" : "\n");
     hop_prompt += "<|im_start|>user\n";
     if (cold || initial_route.lora_boost[0] > 0) {
         hop_prompt += "[Network: " + connectivity_.status_label() + "]\n";
     }
+    if (!plan.discourse_hint.empty()) {
+        hop_prompt += chat_content(plan.discourse_hint) + "\n";
+    }
+    if (!plan.compact_tool_guide.empty()) {
+        hop_prompt += chat_content(plan.compact_tool_guide) + "\n";
+    }
     if (!context.empty()) hop_prompt += "[Background]\n" + chat_content(context) + "\n[Request]\n";
     hop_prompt += chat_content(active_user_text) + "<|im_end|>\n<|im_start|>assistant\n";
 
     std::string combined_output;
     std::string final_text;
-    json::Value tool_log = json::Value::make_array();
     ToolOutcome turn_outcome;
     bool saw_delete_block = false;
     bool aborted = false;
     bool popup_opened_this_turn = false;
     bool had_followup_merge = false;
     bool any_fs_mutated = false;
+    bool did_verifier_retry = false;
+    float retry_temp_delta = 0.0f;
     auto active_route = initial_route;
     struct Decision {
         int arm;
         std::array<float, NeuralEngines::NUM_FEATURES> features;
         float reward;
+        bool has_signal;
     };
     std::vector<Decision> decisions;
     bool reply_ratable = false;
@@ -2224,7 +2719,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
 
         const int forced = force_loop_depth_.load(std::memory_order_acquire);
         const tui::MascotState start_mascot =
-            (forced == 2) ? tui::MascotState::LOOPING_L2 : tui::MascotState::THINKING;
+            (forced >= 2) ? tui::MascotState::LOOPING_L2 : tui::MascotState::THINKING;
         refresh_telemetry(start_mascot, hop == 0 ? "THINKING" : "REASONING");
 
         GenerateRequest req;
@@ -2237,6 +2732,10 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             req.temperature_bias = adaptive->recommended_temp_delta;
             req.loop_bias = adaptive->recommended_loop_bias;
         }
+        if constexpr (requires { req.prefill_lora_weights; req.has_prefill_lora_weights; }) {
+            req.prefill_lora_weights = pc_ctx.dag.prefill_lora_weights;
+            req.has_prefill_lora_weights = true;
+        }
         req.prompt_text = hop_prompt;
         req.user_text = active_user_text;
         req.is_online = connectivity_.is_online();
@@ -2244,7 +2743,20 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         req.error_streak = error_streak_;
         req.turn_count = turn_count;
         req.now_unix_sec = now_unix_sec();
-        req.sampling.force_loop_depth = forced;
+        req.sampling.force_loop_depth = (forced > 0) ? forced : plan.recommended_loop_depth;
+        req.sampling.temperature = std::max(0.05f, plan.recommended_temp - retry_temp_delta);
+        req.sampling.max_new_tokens = plan.recommended_max_tokens;
+        req.sampling.repetition_penalty = 1.12f;
+        req.sampling.repeat_last_n = 256;
+        if constexpr (requires { req.sampling.dola_alpha; }) {
+            req.sampling.dola_alpha = plan.recommended_dola_alpha;
+        }
+        if constexpr (requires { req.sampling.min_p; }) {
+            req.sampling.min_p = 0.05f;
+        }
+        if constexpr (requires { req.sampling.dry_multiplier; }) {
+            req.sampling.dry_multiplier = 0.8f;
+        }
         req.should_abort = [this]() {
             return cancelled() || has_live_followup_.load(std::memory_order_acquire);
         };
@@ -2271,7 +2783,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
                     tui::MascotState ms = tui::MascotState::THINKING;
                     if (tts_.is_speaking()) {
                         ms = tui::MascotState::SPEAKING;
-                    } else if (cur_forced == 2) {
+                    } else if (cur_forced >= 2) {
                         ms = tui::MascotState::LOOPING_L2;
                     }
                     refresh_telemetry(ms);
@@ -2287,6 +2799,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         last_entropy = gr.telemetry.avg_token_entropy;
 
         const std::string hop_text = sanitize_for_display(gr.text);
+        const size_t prev_combined_len = combined_output.size();
         if (!combined_output.empty() && !hop_text.empty()) combined_output.push_back('\n');
         combined_output += hop_text;
         final_text = hop_text;
@@ -2350,20 +2863,28 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             }
             max_hops = std::min(max_hops + 2, 12);
 
-            std::ostringstream steer;
             if (rolled_back) {
-                steer << hop_prompt << "<|im_end|>\n";
-            } else if (prepend_eos_prefix) {
-                steer << (stopped_eos ? "\n" : "<|im_end|>\n");
+                std::string fu_block =
+                    "[Live follow-up merged into ongoing task — preserve completed progress and incorporate seamlessly]: " +
+                    chat_content(merged_fu);
+                if (!fu_kb.empty()) {
+                    fu_block += "\n\n[library04Kn0wledge]:\n" + chat_content(fu_kb);
+                }
+                next_prompt = merge_into_open_user_turn(hop_prompt, fu_block);
+            } else {
+                std::ostringstream steer;
+                if (prepend_eos_prefix) {
+                    steer << (stopped_eos ? "\n" : "<|im_end|>\n");
+                }
+                steer << "<|im_start|>user\n"
+                      << "[Live follow-up merged into ongoing task — preserve completed progress and incorporate seamlessly]: "
+                      << chat_content(merged_fu);
+                if (!fu_kb.empty()) {
+                    steer << "\n\n[library04Kn0wledge]:\n" << chat_content(fu_kb);
+                }
+                steer << "\n<|im_end|>\n<|im_start|>assistant\n";
+                next_prompt = steer.str();
             }
-            steer << "<|im_start|>user\n"
-                  << "[Live follow-up merged into ongoing task — preserve completed progress and incorporate seamlessly]: "
-                  << chat_content(merged_fu);
-            if (!fu_kb.empty()) {
-                steer << "\n\n[library04Kn0wledge]:\n" << chat_content(fu_kb);
-            }
-            steer << "\n<|im_end|>\n<|im_start|>assistant\n";
-            next_prompt = steer.str();
 
             tui::ChatMessage mnote;
             mnote.role = tui::MessageRole::SYSTEM;
@@ -2401,10 +2922,13 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         const auto calls = tools::ToolRuntime::parse_tool_calls(gr.text, &parse_errs);
         const bool routed = gr.telemetry.ml_out.plugin_ran[4] && !gr.generated_tokens.empty();
         if (routed) {
-            decisions.push_back({gr.telemetry.ml_out.selected_arm, gr.telemetry.routing_features, 0.0f});
+            decisions.push_back({gr.telemetry.ml_out.selected_arm, gr.telemetry.routing_features, 0.0f, false});
         }
         if (!parse_errs.empty()) {
-            if (routed) decisions.back().reward = -0.5f;
+            if (routed) {
+                decisions.back().reward = -0.5f;
+                decisions.back().has_signal = true;
+            }
             turn_outcome.failed = true;
             const std::string message = "Incomplete tool request. No tools ran for this step.";
             tui_.add_message({tui::MessageRole::SYSTEM, "Tools", message, {}, false, now_hhmm()});
@@ -2413,15 +2937,63 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             break;
         }
         if (calls.empty()) {
-            reply_ratable = routed && !trim(hop_text).empty();
+            const auto ver = knowledge::CognitiveController::verify_and_clean_response(hop_text, active_user_text);
+            bool hit_rep_stop = false;
+            if constexpr (requires { gr.stopped_on_repetition; }) {
+                hit_rep_stop = gr.stopped_on_repetition;
+            }
+            if ((ver.should_retry || (hit_rep_stop && ver.cleaned_text.size() < 24)) &&
+                !did_verifier_retry && hop + 1 < max_hops) {
+                did_verifier_retry = true;
+                engine_.rollback_kv(pre_hop_snap);
+                capture_engine_telemetry();
+                if (combined_output.size() >= prev_combined_len) {
+                    combined_output.resize(prev_combined_len);
+                }
+                if (routed) {
+                    decisions.back().reward = -0.35f;
+                    decisions.back().has_signal = true;
+                }
+                retry_temp_delta = 0.15f;
+                hop_prompt = merge_into_open_user_turn(
+                    hop_prompt,
+                    "[Self-check: answer directly in 1-4 clear sentences without repeating]");
+                continue;
+            }
+            if (ver.trimmed_repetition || ver.closed_code_fence || ver.stripped_markup) {
+                if (combined_output.size() >= prev_combined_len) {
+                    combined_output.resize(prev_combined_len);
+                    if (!combined_output.empty() && !ver.cleaned_text.empty()) {
+                        combined_output.push_back('\n');
+                    }
+                    combined_output += ver.cleaned_text;
+                }
+            }
+            final_text = ver.cleaned_text;
+            if (ver.should_retry && routed) {
+                decisions.back().reward = -0.35f;
+                decisions.back().has_signal = true;
+            }
+            reply_ratable = routed && !trim(final_text).empty();
             break;
         }
         ToolOutcome step_outcome;
         std::ostringstream resp_prompt;
         resp_prompt << (gr.stopped_on_eos ? "\n<|im_start|>tool\n" : "<|im_end|>\n<|im_start|>tool\n");
 
-        for (const auto& tc : calls) {
+        for (const auto& tc_raw : calls) {
             if (cancelled() || has_live_followup_.load(std::memory_order_acquire)) break;
+            tools::ParsedToolCall tc = tc_raw;
+            knowledge::CognitiveController::normalize_tool_call(tc.name, tc.arguments);
+            const std::string tool_sig =
+                knowledge::CognitiveController::canonical_tool_signature(tc.name, tc.arguments);
+            if (!seen_tool_sigs.insert(tool_sig).second) {
+                resp_prompt << "<tool_response>"
+                            << R"({"ok":false,"output":"Duplicate tool call skipped; synthesize your final answer from previous results."})"
+                            << "</tool_response>\n";
+                continue;
+            }
+
             tui::ChatMessage cmsg;
             cmsg.role = tui::MessageRole::TOOL_CALL;
             cmsg.title = "Tool Call · " + tc.name;
@@ -2433,6 +3005,8 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
 
             const tools::ToolResult tr = tools_->execute(tc);
             step_outcome.record(tr, last_tool_ok_, error_streak_);
+            last_tool_name = tc.name;
+            last_tool_summary = truncate_preview(tr.output, 240);
             if (tc.name == "popup_open" && tr.ok) {
                 popup_opened_this_turn = true;
             }
@@ -2467,15 +3041,22 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
                 tui_.add_message(std::move(rmsg));
             }
 
-            resp_prompt << "<tool_response>" << chat_content(tr.to_json_string()) << "</tool_response>\n";
+            resp_prompt << "<tool_response>"
+                        << chat_content(truncate_preview(tr.to_json_string(), 3072))
+                        << "</tool_response>\n";
         }
 
         if (cancelled()) {
+            engine_.rollback_kv(pre_hop_snap);
+            capture_engine_telemetry();
             aborted = true;
             break;
         }
         turn_outcome.merge(step_outcome);
-        if (routed) decisions.back().reward = step_outcome.reward();
+        if (routed && (step_outcome.attempted || step_outcome.failed)) {
+            decisions.back().reward = step_outcome.reward();
+            decisions.back().has_signal = true;
+        }
         if (has_live_followup_.load(std::memory_order_acquire)) {
             std::string steer_tail;
             if (handle_live_merge_pivot(steer_tail, "", true, false)) {
@@ -2491,33 +3072,56 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
     }
 
     aborted = aborted || cancelled();
-    if (!aborted) pending_personal_queries_.clear();
+    if (!aborted) {
+        pending_personal_queries_.clear();
+    } else {
+        while (pending_personal_queries_.size() > 1) pending_personal_queries_.pop_front();
+    }
     if (any_fs_mutated) {
         refresh_sandbox_counts_cache();
     }
 
     // Ephemeral popup auto-assist (works even without retraining the 3B model!)
-    const auto final_bg_snap = bg_ml_.snapshot();
-    const auto final_route = knowledge::QueryIntentRouter::route(
-        active_user_text,
-        kb_.is_loaded() ? &kb_.semantic_encoder() : nullptr,
-        final_bg_snap ? &final_bg_snap->source_priors : nullptr);
-    if (!aborted && (initial_route.wants_popup_tool || final_route.wants_popup_tool) && !popup_opened_this_turn) {
-        const size_t before_cnt = popups_.open_count();
-        maybe_open_assisted_popup(active_user_text, combined_output,
-                                  initial_route.wants_file_save || final_route.wants_file_save);
-        if (popups_.open_count() > before_cnt) {
-            popup_opened_this_turn = true;
+    if (!aborted && !plan.cancel_popup && !popup_opened_this_turn) {
+        if (plan.wants_report_popup && !final_text.empty()) {
+            const size_t before_cnt = popups_.open_count();
+            maybe_open_assisted_popup(active_user_text, final_text, false, true);
+            if (popups_.open_count() > before_cnt) {
+                popup_opened_this_turn = true;
+            }
+        } else if (plan.wants_popup_open) {
+            const size_t before_cnt = popups_.open_count();
+            maybe_open_assisted_popup(active_user_text, combined_output,
+                                      initial_route.wants_file_save, false);
+            if (popups_.open_count() > before_cnt) {
+                popup_opened_this_turn = true;
+            }
         }
     }
 
-    // Neutral exposures reduce uncertainty without assuming a correct answer.
-    // Keep each tool outcome tied to the exact decision that requested it.
+    // Update LinUCB with real observed signals: tool outcomes, parse/verifier penalties,
+    // or a mild implicit completion reward (+0.20) for verified non-repetitive replies.
+    // Later /feedback good|bad uses adjust_reward() to revise b without double-counting xx^T.
     bool saved_learning = true;
+    bool last_decision_updated = false;
+    float last_decision_reward = 0.0f;
     if (!aborted && !refresh_learning()) saved_learning = false;
     if (!aborted && saved_learning) {
-        for (const auto& decision : decisions) {
+        for (size_t i = 0; i < decisions.size(); ++i) {
+            auto& decision = decisions[i];
+            if (!decision.has_signal) {
+                if (i + 1 == decisions.size() && reply_ratable) {
+                    decision.reward = 0.20f;
+                    decision.has_signal = true;
+                } else {
+                    continue;
+                }
+            }
             engine_.dynamic_ml().bandit().update(decision.arm, decision.features, decision.reward);
+            if (i + 1 == decisions.size()) {
+                last_decision_updated = true;
+                last_decision_reward = decision.reward;
+            }
         }
         knowledge::BgMlObservation obs;
         obs.reward = 0.5f + 0.5f * turn_outcome.reward();
@@ -2525,11 +3129,20 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
                              std::chrono::steady_clock::now() - t_turn_start).count();
         obs.token_entropy = last_entropy;
         obs.active_loop_depth = last_loop_depth;
+        obs.top_source = references.empty() ? -1 : static_cast<int>(references.front().source);
         obs.tool_ok = !turn_outcome.failed;
         obs.popup_used = popup_opened_this_turn;
         obs.had_followup = had_followup_merge;
         bg_ml_.observe_turn(obs);
         saved_learning = save_learning();
+    }
+
+    if (!aborted) {
+        cognitive_.record_turn(plan, final_text.empty() ? combined_output : final_text,
+                               last_tool_name, last_tool_summary, popup_opened_this_turn);
+        (void)pillar_c_.record_turn_commit(pc_ctx.dag, pc_ctx.generated_artifacts,
+                                           engine_.kv_ring().total_pushed(0, 0),
+                                           last_tool_name);
     }
 
     if (memory_) {
@@ -2542,6 +3155,8 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
         if (!aborted && reply_ratable) {
             meta["routing_arm"] = decisions.back().arm;
             meta["routing_features"] = feature_array(decisions.back().features);
+            meta["routing_updated"] = last_decision_updated;
+            meta["routing_initial_reward"] = static_cast<double>(last_decision_reward);
         }
         if (!aborted && !references.empty() && !trim(final_text).empty()) {
             const auto& hit = references.front();
@@ -2560,7 +3175,6 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             final_text = (final_text.empty() ? combined_output : final_text) + "\n" + warning;
         }
         memory_->set_kv_cursor(engine_.kv_ring().total_pushed(0, 0));
-        memory_->checkpoint();
     }
 
     const tui::MascotState end_mascot =

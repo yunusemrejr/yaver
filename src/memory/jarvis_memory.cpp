@@ -1,5 +1,6 @@
 #include "memory/jarvis_memory.hpp"
 
+#include "knowledge/cognitive_controller.hpp"
 #include "tools/proc_util.hpp"
 #include "tools/mini_json.hpp"
 
@@ -44,10 +45,45 @@ std::string format_utc(int64_t ts) {
 }
 
 std::string ascii_lower(std::string_view sv) {
+    // Full ASCII + UTF-8 Turkish case folding (İ->i, Ş->ş, Ğ->ğ, Ç->ç, Ö->ö, Ü->ü)
+    // so Turkish names, retractions, and memory searches match accurately.
     std::string out;
     out.reserve(sv.size());
-    for (unsigned char c : sv) {
-        out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+    for (size_t i = 0; i < sv.size(); ++i) {
+        const uint8_t c = static_cast<uint8_t>(sv[i]);
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if (i + 1 < sv.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(sv[i + 1]);
+            if (c == 0xC4 && b1 == 0xB0) { // İ -> i
+                out.push_back('i');
+                ++i;
+            } else if (c == 0xC4 && b1 == 0x9E) { // Ğ -> ğ
+                out.push_back(static_cast<char>(0xC4));
+                out.push_back(static_cast<char>(0x9F));
+                ++i;
+            } else if (c == 0xC5 && b1 == 0x9E) { // Ş -> ş
+                out.push_back(static_cast<char>(0xC5));
+                out.push_back(static_cast<char>(0x9F));
+                ++i;
+            } else if (c == 0xC3 && b1 == 0x87) { // Ç -> ç
+                out.push_back(static_cast<char>(0xC3));
+                out.push_back(static_cast<char>(0xA7));
+                ++i;
+            } else if (c == 0xC3 && b1 == 0x96) { // Ö -> ö
+                out.push_back(static_cast<char>(0xC3));
+                out.push_back(static_cast<char>(0xB6));
+                ++i;
+            } else if (c == 0xC3 && b1 == 0x9C) { // Ü -> ü
+                out.push_back(static_cast<char>(0xC3));
+                out.push_back(static_cast<char>(0xBC));
+                ++i;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
     }
     return out;
 }
@@ -142,11 +178,12 @@ bool exec_sql(sqlite3* db, const char* sql, std::string* err = nullptr) {
 
 double token_overlap_score(std::string_view query, std::string_view doc) {
     auto tokenize = [](std::string_view sv) {
+        const std::string folded = ascii_lower(sv);
         std::set<std::string> toks;
         std::string cur;
-        for (unsigned char c : sv) {
+        for (unsigned char c : folded) {
             if (std::isalnum(c) || c == '_' || c >= 0x80u) {
-                cur.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+                cur.push_back(static_cast<char>(c));
             } else if (!cur.empty()) {
                 if (cur.size() >= 2) toks.insert(std::move(cur));
                 cur.clear();
@@ -813,7 +850,11 @@ std::vector<Declaration> declarations_in(std::string_view user_text) {
                 const auto neg = normalized.find(negative);
                 if (neg != std::string::npos) {
                     if (neg + negative.size() != normalized.size()) break;
-                    value = trim_copy(std::string_view(value).substr(0, neg));
+                    // Slice value at its last whitespace boundary (not normalized byte offset,
+                    // since UTF-8 'İ' is 2 bytes while folded 'i' is 1 byte).
+                    const auto last_sp = value.rfind(' ');
+                    if (last_sp == std::string::npos) break;
+                    value = trim_copy(std::string_view(value).substr(0, last_sp));
                     confidence = 0;
                 }
             }
@@ -841,19 +882,42 @@ bool JarvisMemory::extract_and_save_facts_locked(std::string_view user_text, int
             continue;
         }
         // Keep the historical row and transcript, but retire a matching
-        // retraction from active recall. A later statement reuses the key.
-        sqlite3_stmt* raw = nullptr;
-        if (sqlite3_prepare_v2(db_, "UPDATE facts SET category='_retracted',confidence=0,emb=NULL "
-                                    "WHERE key=?1 AND value=?2 COLLATE NOCASE", -1, &raw, nullptr) != SQLITE_OK) {
+        // retraction from active recall. Use UTF-8 Turkish-aware matching in C++
+        // since SQLite COLLATE NOCASE is ASCII-only.
+        sqlite3_stmt* sel = nullptr;
+        std::vector<int64_t> retract_ids;
+        const std::string target_low = ascii_lower(f.value);
+        if (sqlite3_prepare_v2(db_, "SELECT id, value FROM facts WHERE key=?1 AND category!='_retracted'",
+                               -1, &sel, nullptr) != SQLITE_OK) {
             last_error_ = sqlite3_errmsg(db_);
             return false;
         }
-        StmtGuard stmt(raw);
-        sqlite3_bind_text(stmt, 1, f.key, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, 2, f.value.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) != SQLITE_DONE) {
-            last_error_ = sqlite3_errmsg(db_);
-            return false;
+        {
+            StmtGuard stmt(sel);
+            sqlite3_bind_text(stmt, 1, f.key, -1, SQLITE_STATIC);
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                const int64_t fid = sqlite3_column_int64(stmt, 0);
+                const unsigned char* vp = sqlite3_column_text(stmt, 1);
+                const int vn = sqlite3_column_bytes(stmt, 1);
+                const std::string_view val_sv = (vp && vn > 0)
+                    ? std::string_view(reinterpret_cast<const char*>(vp), static_cast<size_t>(vn))
+                    : std::string_view{};
+                if (ascii_lower(val_sv) == target_low) retract_ids.push_back(fid);
+            }
+        }
+        for (int64_t fid : retract_ids) {
+            sqlite3_stmt* upd = nullptr;
+            if (sqlite3_prepare_v2(db_, "UPDATE facts SET category='_retracted',confidence=0,emb=NULL WHERE id=?1",
+                                   -1, &upd, nullptr) != SQLITE_OK) {
+                last_error_ = sqlite3_errmsg(db_);
+                return false;
+            }
+            StmtGuard ustmt(upd);
+            sqlite3_bind_int64(ustmt, 1, fid);
+            if (sqlite3_step(ustmt) != SQLITE_DONE) {
+                last_error_ = sqlite3_errmsg(db_);
+                return false;
+            }
         }
     }
     return true;
@@ -1012,7 +1076,15 @@ int64_t JarvisMemory::record_turn_and_persist(const TurnRecord& turn) {
         (void)util::atomic_write_file(archive_path, cur, nullptr, 0644);
     }
 
-    (void)checkpoint_locked();
+    // The turn transaction above is already durable via WAL + synchronous=FULL.
+    // Avoid full blocking WAL checkpoint amplification on every single turn write:
+    // run non-blocking PASSIVE checkpoint normally, and FULL every 8 turns (plus explicit shutdown).
+    if (count % 8 == 0) {
+        (void)checkpoint_locked();
+    } else {
+        int log_frames = 0, ckpt_frames = 0;
+        (void)sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, &log_frames, &ckpt_frames);
+    }
     return inserted_id;
 }
 
@@ -1206,6 +1278,14 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
         }
     }
 
+    // Calibrated unified scoring scale in [0, 1] across turns and facts with exponential recency decay.
+    const double now_sec = static_cast<double>(std::time(nullptr));
+    auto recency_factor = [now_sec](int64_t ts) noexcept {
+        if (ts <= 0) return 0.85;
+        const double age_days = std::max(0.0, (now_sec - static_cast<double>(ts)) / 86400.0);
+        return 0.78 + 0.22 * std::exp(-age_days / 14.0);
+    };
+
     // 2. Cosine similarity scan over bounded recent turns with embeddings.
     if (!query_emb.empty()) {
         sqlite3_stmt* raw = nullptr;
@@ -1229,13 +1309,11 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
                 const auto id = sqlite3_column_int64(stmt, 0);
                 if (auto it = turn_hits.find(id); it != turn_hits.end()) {
                     it->second.cosine_score = cos;
-                    it->second.score += 0.65 * cos;
-                } else if (!for_prompt || cos >= 0.55) {
+                    it->second.score = std::clamp(0.45 * it->second.bm25_score + 0.55 * cos, 0.0, 1.0);
+                } else if (!for_prompt || cos >= 0.42) {
                     candidates.emplace_back(cos, id);
                 }
             }
-            // Only fetch text for the best semantic matches. Long transcripts
-            // should not be materialized for every comparison.
             const size_t n = std::min(top_k, candidates.size());
             std::partial_sort(candidates.begin(), candidates.begin() + n, candidates.end(), std::greater<>());
             sqlite3_stmt* hit_raw = nullptr;
@@ -1257,20 +1335,26 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
                     h.label = reinterpret_cast<const char*>(role);
                     h.content.assign(reinterpret_cast<const char*>(body), sqlite3_column_bytes(hit, 2));
                     h.cosine_score = cos;
-                    h.score = 0.65 * cos;
+                    h.score = std::clamp(0.55 * cos, 0.0, 1.0);
                     turn_hits.emplace(id, std::move(h));
                 }
             }
         }
     }
 
-    // 3. Facts search (token overlap + cosine similarity + confidence weight).
+    // Apply unified normalization + recency decay to turn hits
+    for (auto& [_, h] : turn_hits) {
+        h.score = std::clamp(h.score, 0.0, 1.0) * recency_factor(h.ts);
+    }
+
+    // 3. Facts search (token overlap + cosine similarity + confidence weight, same [0, 1] scale).
+    //    Scan up to 2048 active facts so relevant older facts are not dropped by a narrow pre-filter.
     {
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(
                 db_,
                 "SELECT id, ts, key, value, category, confidence, emb "
-                "FROM facts WHERE category!='_retracted' ORDER BY confidence DESC, ts DESC LIMIT 512;",
+                "FROM facts WHERE category!='_retracted' ORDER BY ts DESC LIMIT 2048;",
                 -1, &raw, nullptr) == SQLITE_OK) {
             StmtGuard stmt(raw);
             while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -1286,7 +1370,7 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
                 h.label = col_str(2);
                 h.content = col_str(3);
                 const std::string cat = col_str(4);
-                const double conf = sqlite3_column_double(stmt, 5);
+                const double conf = std::clamp(sqlite3_column_double(stmt, 5), 0.0, 1.0);
                 const double lex = token_overlap_score(query, h.label + " " + h.content + " " + cat);
                 double cos = 0.0;
                 if (!query_emb.empty()) {
@@ -1295,11 +1379,13 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
                     cos = std::max(0.0, cosine_sim(query_emb, blob_to_vec(blob, nbytes)));
                 }
                 if (query.empty() && query_emb.empty()) {
-                    h.score = 0.4 * conf;
+                    h.score = 0.45 * conf * recency_factor(h.ts);
                 } else if (lex > 0.0 || cos > 0.05) {
                     h.bm25_score = lex;
                     h.cosine_score = cos;
-                    h.score = 0.55 * lex + 0.65 * cos + 0.25 * conf;
+                    // Same [0, 1] convex scale as turns, with a modest fact reliability prior
+                    const double raw_s = 0.40 * lex + 0.42 * cos + 0.18 * conf;
+                    h.score = std::clamp(raw_s, 0.0, 1.0) * (0.85 + 0.15 * recency_factor(h.ts));
                 } else {
                     continue;
                 }
@@ -1391,7 +1477,9 @@ std::string JarvisMemory::build_recall_context(std::string_view query,
             if (!t.metadata.empty() && json::parse(t.metadata, meta, nullptr) &&
                 (meta.at("aborted").as_bool() || meta.at("no_weights").as_bool() ||
                  meta.at("local_recall").as_bool())) continue;
-            if (t.role == "assistant" && t.content.starts_with("YAVER is running in no-weights mode")) continue;
+            if (t.role == "assistant" &&
+                (t.content.starts_with("YAVER is running in no-weights mode") ||
+                 knowledge::CognitiveController::is_repetitive_or_degenerate(t.content))) continue;
             append("[" + t.role + "] " + sanitize_single_line(t.content, 160) + "\n");
         }
     }

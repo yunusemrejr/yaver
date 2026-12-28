@@ -158,6 +158,9 @@ struct SearchOptions {
     size_t snippet_chars = 360;
     const float* query_hidden = nullptr;
     size_t query_hidden_dim = 0;
+    // Optional precomputed intent route & query embedding to avoid redundant per-turn passes.
+    const IntentRouteResult* precomputed_route = nullptr;
+    const std::vector<float>* precomputed_query_unit = nullptr;
 };
 
 // Pure C++20 zero-copy mmap reader + hybrid BM25F + distilled INT8 AVX2 semantic search

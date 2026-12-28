@@ -88,11 +88,16 @@ public:
     void append(uint32_t layer, uint32_t step_slot, int64_t logical_pos,
                 const float* k_raw, const float* v_raw);
 
+    // Overwrite the most recently appended entry in-place (COW-safe) without changing metadata.
+    void overwrite_last(uint32_t layer, uint32_t step_slot, int64_t logical_pos,
+                        const float* k_raw, const float* v_raw);
+
     // Number of active KV entries (sink_len + ring_len) for a (layer, step_slot).
     uint32_t active_len(uint32_t layer, uint32_t step_slot) const noexcept;
     uint32_t sink_len(uint32_t layer, uint32_t step_slot) const noexcept;
     uint32_t ring_len(uint32_t layer, uint32_t step_slot) const noexcept;
     uint64_t evicted_count(uint32_t layer, uint32_t step_slot) const noexcept;
+    bool has_evictions(uint32_t layer, uint32_t step_slot) const noexcept;
     uint64_t total_pushed(uint32_t layer, uint32_t step_slot) const noexcept;
 
     // Fast hot-path F16 accessor (zero dequantization copy; halves KV RAM & doubles attention bandwidth).
@@ -108,11 +113,16 @@ public:
     // Effective RoPE position for a query at `q_logical_pos` relative to the current window.
     int effective_query_pos(uint32_t layer, uint32_t step_slot, int64_t q_logical_pos) const noexcept;
 
+    // SO(2)-ready key RoPE position for the next entry to be appended.
+    int64_t next_key_rope_pos(uint32_t layer, uint32_t step_slot, int64_t logical_pos) const noexcept;
+
     // Compact metadata snapshot/restore for single-entity continuity
     KvRingSnapshot snapshot_metadata() const;
     bool restore_metadata(const KvRingSnapshot& snap);
     bool rollback_to(const KvRingSnapshot& snap);
+    bool keep_prefix_since(const KvRingSnapshot& pre_snap, uint32_t keep_tokens);
     void sync_slot_from_zero(uint32_t layer, uint32_t dst_slot);
+    void sync_slot_tail_from_zero(uint32_t layer, uint32_t dst_slot);
     bool save_metadata(const std::string& path) const;
     bool load_metadata(const std::string& path);
 

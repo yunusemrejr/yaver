@@ -1,7 +1,11 @@
 #include "knowledge/bg_ml_supervisor.hpp"
+#include "knowledge/cognitive_controller.hpp"
 #include "knowledge/knowledge_ml.hpp"
 #include "knowledge/library04k.hpp"
 #include "knowledge/popup_templates.hpp"
+#include "knowledge/yun_bridge.hpp"
+#include "popup/popup_protocol.hpp"
+#include <sqlite3.h>
 
 #include <chrono>
 #include <cmath>
@@ -222,7 +226,7 @@ void test_popup_templates_and_hardening() {
     PopupTemplateEngine eng;
 
     const auto curated = eng.list_curated_templates();
-    CHECK(curated.size() == 12, "Expected 12 curated micro-tools");
+    CHECK(curated.size() == 18, "Expected 18 curated micro-tools");
     for (const auto& c : curated) {
         PopupRenderPlan p;
         CHECK(eng.get_curated_template(c.id, p), "get_curated_template: " + c.id);
@@ -417,6 +421,132 @@ void test_reranker_and_bg_supervisor_low_cpu() {
     sup.stop();
     CHECK(sup.snapshot()->observations == snap->observations + 25, "Stop drains accepted observations");
     CHECK(!sup.is_running(), "Supervisor stopped cleanly");
+    CHECK(snap->recommended_temp_delta <= 0.0f,
+          "Negative drift must sharpen decoding (temp_delta <= 0), not raise randomness");
+}
+
+void test_yun_bridge_readonly_offline_and_cognitive_controller() {
+    // 1. Build a small isolated read-only yuncontext library.db + yunusnotes dir
+    const fs::path tmp = fs::temp_directory_path() / ("test_yun_ro_" + std::to_string(getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "notes" / "core");
+    {
+        std::ofstream nf(tmp / "notes" / "core" / "standing.md");
+        nf << "# Standing Offline Rule\nAlways run bounded builds and verify results offline.\n";
+    }
+    const std::string lib_db = (tmp / "library.db").string();
+    {
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open(lib_db.c_str(), &db) == SQLITE_OK, "Create temp yuncontext library.db");
+        const char* ddl =
+            "CREATE TABLE cards (id INTEGER PRIMARY KEY, ref TEXT, topic TEXT, topic_title TEXT, "
+            "title TEXT, keys TEXT, gist TEXT, body TEXT, check_line TEXT, hash INTEGER, file TEXT, line INTEGER);"
+            "CREATE VIRTUAL TABLE cards_fts USING fts5(title, keys, gist, body, content='cards', content_rowid='id');"
+            "INSERT INTO cards VALUES (1,'card01','cpp','C++','Check AVX2 parity','avx2 simd quant',"
+            "'Compare scalar and AVX2 kernels on edge sizes.','Always validate non-multiple-of-32 tails.','make test',1,'c.md',1);"
+            "INSERT INTO cards_fts(rowid,title,keys,gist,body) VALUES (1,'Check AVX2 parity','avx2 simd quant',"
+            "'Compare scalar and AVX2 kernels on edge sizes.','Always validate non-multiple-of-32 tails.');";
+        CHECK(sqlite3_exec(db, ddl, nullptr, nullptr, nullptr) == SQLITE_OK, "Populate temp library.db");
+        sqlite3_close(db);
+    }
+
+    const auto mtime_before = fs::last_write_time(lib_db, ec);
+    YunLiveBridge bridge;
+    YunBridgeConfig ycfg;
+    ycfg.home_dir = tmp.string();
+    ycfg.workspace_root = tmp.string();
+    ycfg.yuncontext_library_db = lib_db;
+    ycfg.yunusnotes_dir = (tmp / "notes").string();
+    ycfg.yunwiki_bin = "/nonexistent/yunwiki";
+    CHECK(bridge.init(ycfg), "YunLiveBridge initializes cleanly offline");
+    const auto st = bridge.status();
+    CHECK(st.strictly_read_only, "YunLiveBridge is strictly read-only");
+    CHECK(st.has_yuncontext_library && st.yuncontext_cards == 1, "Opened temp yuncontext library.db RO");
+    CHECK(st.has_yunusnotes && st.yunusnotes_docs == 1, "Indexed temp yunusnotes offline");
+
+    // Verify FTS5 query sanitizer handles punctuation/quotes safely
+    const std::string safe_q = YunLiveBridge::build_safe_fts5_query("what? \"avx2\": (parity) --test!");
+    CHECK(!safe_q.empty() && safe_q.find('?') == std::string::npos, "Safe FTS5 query strips unsafe chars");
+
+    UnifiedSearchOptions opts;
+    opts.is_online = false;
+    opts.allow_online_cli = false;
+    opts.top_k = 4;
+    const auto hits = bridge.search("AVX2 parity bounded builds", opts);
+    CHECK(!hits.empty(), "Offline unified search returns hits from yuncontext card + yunusnotes");
+    std::string card_body;
+    CHECK(bridge.read_item(YunSource::YUNCONTEXT_CARD, "card01", card_body) &&
+          card_body.find("non-multiple-of-32") != std::string::npos,
+          "Read-only read_item retrieves full yuncontext guidance card");
+    bridge.shutdown();
+    CHECK(fs::last_write_time(lib_db, ec) == mtime_before,
+          "Read-only yuncontext access NEVER modifies database mtime");
+    fs::remove_all(tmp, ec);
+
+    // 2. CognitiveController: deterministic math, follow-ups, popup patches, tool norm & rep cleanup
+    std::string math_ans;
+    CHECK(CognitiveController::try_solve_math_directly("what is (128 * 37) + 2^10?", math_ans) &&
+          math_ans.find("5760") != std::string::npos, "Deterministic math solves (128*37)+2^10 = 5760");
+    CHECK(CognitiveController::try_solve_math_directly("15% of 240", math_ans) &&
+          math_ans.find("36") != std::string::npos, "Deterministic math solves percentage");
+    CHECK(CognitiveController::try_solve_math_directly("255 to hex", math_ans) &&
+          math_ans.find("0xFF") != std::string::npos, "Deterministic math converts base");
+    CHECK(CognitiveController::try_solve_math_directly("100 km to miles", math_ans) &&
+          math_ans.find("62.13") != std::string::npos, "Deterministic math converts units");
+    CHECK(!CognitiveController::try_solve_math_directly("explain why 2+2=4 in Peano arithmetic", math_ans),
+          "Deterministic math never hijacks conceptual questions");
+
+    CognitiveController cc;
+    ActivePopupState no_pop{};
+    auto p1 = cc.plan_turn("Compare Redis and Memcached caching", false, no_pop);
+    cc.record_turn(p1, "1. Redis supports persistence and rich data structures.\n2. Memcached is a simple multi-threaded KV cache.");
+    auto p2 = cc.plan_turn("Explain the second one in more detail", false, no_pop);
+    CHECK(p2.is_followup && p2.rewritten_query.find("Memcached") != std::string::npos &&
+          !p2.discourse_hint.empty(), "Follow-up ordinal resolves 'the second one' to Memcached");
+
+    ActivePopupState open_pop{7, "data-chart-studio", "Data Chart Studio"};
+    auto p3 = cc.plan_turn("switch to dark mode", false, open_pop);
+    CHECK(p3.wants_popup_patch && !p3.wants_popup_open, "Normal follow-up triggers popup live patch");
+
+    auto p4 = cc.plan_turn("explain regex no popup just text", false, no_pop);
+    CHECK(p4.cancel_popup && !p4.wants_popup_open, "Explicit 'no popup' cancels popup intent");
+
+    std::string tname = "search_web";
+    yaver::json::Value targs = yaver::json::Value::make_object();
+    targs["q"] = "cpp20";
+    CognitiveController::normalize_tool_call(tname, targs);
+    CHECK(tname == "web_search" && targs.get_string("query") == "cpp20",
+          "normalize_tool_call repairs tool name and argument aliases");
+
+    const std::string dirty =
+        "Caching reduces latency by storing hot values near the CPU. "
+        "Caching reduces latency by storing hot values near the CPU. "
+        "Caching reduces latency by storing hot values near the CPU.\n```cpp\nint x = 1;";
+    const auto ver = CognitiveController::verify_and_clean_response(dirty);
+    CHECK(ver.trimmed_repetition && ver.closed_code_fence &&
+          ver.cleaned_text.find("```") != std::string::npos,
+          "Response verifier strips sentence loops and closes unclosed code fence");
+
+    // 3. Upgraded PopupTemplateEngine (18 templates, single CSP, report viewer) & YPOP response frames
+    PopupTemplateEngine pte;
+    CHECK(pte.list_curated_templates().size() >= 18, "At least 18 curated offline HTML studio tools");
+    PopupRenderPlan chart_plan;
+    CHECK(pte.get_curated_template("data-chart-studio", chart_plan) &&
+          chart_plan.html.find("connect-src 'none'") != std::string::npos,
+          "New data-chart-studio has strict offline CSP");
+    const size_t csp1 = chart_plan.html.find("Content-Security-Policy");
+    const size_t csp2 = (csp1 == std::string::npos) ? std::string::npos
+                                                    : chart_plan.html.find("Content-Security-Policy", csp1 + 1);
+    CHECK(csp1 != std::string::npos && csp2 == std::string::npos,
+          "Exactly one strict CSP meta tag (no double-CSP)");
+    const std::string rpt = PopupTemplateEngine::build_report_popup_html("Audit Report", "## Summary\nAll good.");
+    CHECK(rpt.find("Audit Report") != std::string::npos && rpt.find("connect-src 'none'") != std::string::npos,
+          "build_report_popup_html generates hardened offline report viewer");
+    CHECK(yaver::popup::is_response_frame_type(yaver::popup::FrameType::ACK) &&
+          yaver::popup::is_response_frame_type(yaver::popup::FrameType::EVAL_RESULT) &&
+          yaver::popup::is_response_frame_type(yaver::popup::FrameType::JS_ERROR),
+          "Bidirectional YPOP response frame types registered");
 }
 
 } // namespace
@@ -427,6 +557,7 @@ int main() {
     test_real_archive_and_recall();
     test_popup_templates_and_hardening();
     test_reranker_and_bg_supervisor_low_cpu();
+    test_yun_bridge_readonly_offline_and_cognitive_controller();
 
     if (g_failed == 0) {
         std::cout << "[PASS] test_library04k: ALL CHECKS PASSED!\n";

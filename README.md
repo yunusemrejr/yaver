@@ -6,7 +6,7 @@
 
 **Yunus's Agent for Verification, Execution and Research**
 
-YAVER is an offline-first, single-entity local AI agent written in pure C++20 for Linux. It pairs a custom zero-copy `mmap` AVX2/FMA/F16C inference runtime (zero-OpenMP hybrid short-spin/futex `ComputePool` + fused QKV/Gate+Up+SiLU kernels) with a looped 3B Transformer (`YAVER-Looped-3B-Q4-DynamicML-DynamicLoRA-ContinuousContext`), three built-in neural metacognitive engines, six DynamicML plugins, four dynamically mixed `.ylora` adapters, the ultra-compact **`library04Kn0wledge`** offline knowledge & template archive (`12.96 MB` LZMA2 + BM25F + distilled 96-d INT8 AVX2 semantic encoder + online reranker MLP + always-on self-healing evolving `BackgroundMLSupervisor`), ephemeral WebKitGTK 4.1 rendered HTML popups (zero standalone files on disk unless asked to save), SOTA non-blocking live follow-up message merging in the TUI, continuous SQLite/FTS5 + Markdown memory, a 24-tool sandboxed runtime with a hard delete-blocking shield, a pure C++ robotic English streaming TTS synthesizer, and an event-driven 0%-idle-CPU 24-bit TrueColor animated TUI.
+YAVER is an offline-first, single-entity local AI agent written in pure C++20 for Linux. It pairs a custom zero-copy `mmap` AVX2/FMA/F16C inference runtime (zero-OpenMP hybrid short-spin/futex `ComputePool`, hoisted-bias tiled Q4_0 GEMM, `maddubs` Q8_0 LM head, post-RoPE GQA attention, and exact lossless prompt-lookup speculative decoding) with a looped 3B Transformer (`YAVER-Looped-3B-Q4-DynamicML-DynamicLoRA-ContinuousContext`, guarded adaptive loop depth `T=1..4` + sparse top-64 APC-DoLa + DRY/Min-P anti-repetition decoding), three built-in neural metacognitive engines, six DynamicML plugins (Sherman-Morrison LinUCB with forgetting & reward revision, dual-regime chaos/collapse detector, online ECE/Brier calibration), four dynamically mixed `.ylora` adapters, the ultra-compact **`library04Kn0wledge`** archive (`12.96 MB` LZMA2 + BM25F + distilled 96-d INT8 AVX2 semantic encoder), a strictly **read-only, offline-first `YunLiveBridge`** fusing live local `yuncontext` (`SQLITE_OPEN_READONLY` + `zdict` zstd), `yunusnotes`, `yunwiki`, `yuncomponents`, and `yunskills` via wRRF + MMR, a **`CognitiveController`** (follow-up coreference rewriting, verified deterministic math/unit/base solver, proactive tool planning, and response verification), warm bidirectional WebKitGTK 4.1 studio HTML popups (18 interactive tools + interactive report viewer + live `yuncomponents` templates), continuous SQLite/FTS5 + Markdown memory, a 27-tool sandboxed runtime (`rg`/`fdfind` ranked computer search, multi-backend SSRF-guarded web search, hard delete-blocking shield), a pure C++ robotic English streaming TTS synthesizer, and an event-driven 24-bit TrueColor animated TUI.
 
 - **GitHub:** https://github.com/yunusemrejr/yaver
 - **Project Page:** https://www.yunusemrevurgun.com/yaver
@@ -89,19 +89,19 @@ TUI mascot states: `IDLE`, `THINKING`, `LOOPING_L2`, `SPEAKING`, `TOOL_EXEC`, `P
 
 ## Subsystems
 
-### 24 Sandboxed Tools (`src/tools/tool_runtime.hpp`)
+### 27 Sandboxed Tools (`src/tools/tool_runtime.hpp`)
 
-Tool calls are parsed from `<tool_call>{"name":"...","arguments":{...}}</tool_call>` blocks outside `<think>...</think>` spans (max 6 tool hops per turn, extended smoothly on live follow-up merges).
+Tool calls are parsed from `<tool_call>{"name":"...","arguments":{...}}</tool_call>` blocks outside `<think>...</think>` spans (with JSON self-repair, alias normalization, and per-turn duplicate-call blocking; max 6 tool hops per turn, extended smoothly on live follow-up merges).
 
 | # | Tool | Purpose | Gate / Connectivity |
 |---|---|---|---|
-| 1 | `web_search` | Query web search endpoint | Requires online; offline-aware |
-| 2 | `web_fetch` | Fetch URL content | Requires online; offline-aware |
+| 1 | `web_search` | Per-container DDG + Wikipedia OpenSearch + optional `YAVER_SEARXNG_URL` with 5-min TTL cache and honest 429/CAPTCHA detection | Requires online; offline-aware |
+| 2 | `web_fetch` | SSRF-guarded fetch (blocks loopback/RFC1918/metadata/resolved private IPs) with Readability main-content extraction | Requires online; offline-aware |
 | 3 | `read_document` | Extract text/metadata via `DocReader` (PDF, SQLite, RTF, ZIP/DOCX/XLSX/PPTX/ODT/ODS/ODP/EPUB, HTML, XML) | Read-only |
 | 4 | `read_file` | Read file contents / line slice | Read-only |
 | 5 | `list_dir` | List directory entries | Read-only |
-| 6 | `find_files` | Find files by pattern | Read-only |
-| 7 | `grep_text` | Search text across files | Read-only |
+| 6 | `find_files` | `fdfind`-backed (with pruned C++ fallback) relevance-ranked file finder | Read-only |
+| 7 | `grep_text` | `rg`-backed (with pruned C++ fallback) regex/fixed-string search with context lines & noise-dir pruning | Read-only |
 | 8 | `write_file` | Create or overwrite file with backup | Permission modal + DeleteShield |
 | 9 | `edit_file` | Apply targeted edit with unified diff preview | Permission modal + DeleteShield |
 | 10 | `run_terminal` | Execute shell command on host | Read-only classifier; permission modal if mutating; DeleteShield |
@@ -109,16 +109,24 @@ Tool calls are parsed from `<tool_call>{"name":"...","arguments":{...}}</tool_ca
 | 12 | `bridge_stage` | Copy host file into staging area (`manifest.json`) | Sandbox-only |
 | 13 | `bridge_diff` | Generate unified diff between staged file and host target | Read-only |
 | 14 | `bridge_apply` | Promote staged file onto host with backup | Permission modal + DeleteShield |
-| 15 | `memory_search` | Hybrid FTS5 BM25 + cosine search over continuous memory | Read-only |
+| 15 | `memory_search` | Hybrid FTS5 BM25 + cosine + recency search over continuous memory | Read-only |
 | 16 | `memory_save_fact` | Persist structured fact (`key`, `value`, `category`, `confidence`) | Continuous memory append |
 | 17 | `doc_read` | Read one of the 7 living Markdown docs | Read-only (sandboxed to `docs_dir`) |
 | 18 | `doc_append` | Append entry to one of the 7 living Markdown docs | Permission modal (never deletes) |
 | 19 | `doc_list` | List living Markdown docs in `<data_dir>/docs/` | Read-only |
 | 20 | `knowledge_search` | Hybrid BM25F + distilled 96-d INT8 AVX2 semantic + online MLP rerank over `library04Kn0wledge` | Read-only (`mmap` `.ykb`) |
 | 21 | `knowledge_read` | Decompress and read a `library04Kn0wledge` entry/skill/component/template on demand | Read-only (CRC32-checked LZMA2) |
-| 22 | `popup_open` | Render an ephemeral interactive HTML/CSS/JS popup window (WebKitGTK 4.1) from custom code or templates | Ephemeral RAM-only (0 disk files; saved in Jarvis memory) |
-| 23 | `popup_update` | Live-patch an open popup (`EVAL_JS` without losing input state, or `LOAD_HTML` reload) | Ephemeral RAM-only |
+| 22 | `popup_open` | Render an ephemeral interactive HTML/CSS/JS popup window (warm WebKitGTK 4.1) from custom code, 18 curated studio tools, live `yuncomponents`, or report viewer | Ephemeral RAM-only (0 disk files; saved in Jarvis memory) |
+| 23 | `popup_update` | Live-patch an open popup (`EVAL_JS` with bidirectional `EVAL_RESULT`/`JS_ERROR` feedback, or `LOAD_HTML` reload) | Ephemeral RAM-only |
 | 24 | `popup_list` | List currently open ephemeral popups and recent Jarvis popup history | Read-only |
+| 25 | `computer_search` | Unified fast `fdfind` + `rg` ranked filename & content search pruning `.git`/`node_modules`/`build`/`target`/`.venv` | Read-only |
+| 26 | `yun_search` | Unified strictly read-only, offline-first wRRF + MMR search across `library04Kn0wledge`, `yuncontext`, `yunusnotes`, `yunwiki`, `yuncomponents`, and `yunskills` | Strictly read-only, offline-first |
+| 27 | `yun_read` | Strictly read-only drill-down reader for any `yun*` entry/card/note/skill/component | Strictly read-only, offline-first |
+
+### Read-Only Offline `YunLiveBridge` & `CognitiveController` (`src/knowledge/yun_bridge.hpp`, `src/knowledge/cognitive_controller.hpp`)
+
+- **`YunLiveBridge` (Strictly Read-Only & 100% Offline-First):** Connects YAVER alongside its bundled `library04Kn0wledge.ykb` directly to live local `yuncontext` (`SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON` + `dlopen("libzstd.so.1")` dictionary decompression of `episodes.body` + `cards_fts`), `yunusnotes`, `yunskills`, `yuncomponents`, and read-only `yunwiki --local --offline`. Zero write paths exist anywhere in the bridge; results across all sources fuse via **Weighted Reciprocal Rank Fusion (wRRF)**, workspace-proximity & recency priors, and **Maximal Marginal Relevance (MMR)** deduplication in milliseconds without internet access. On hosts without `~/.yun*`, it degrades cleanly to `library04Kn0wledge.ykb`.
+- **`CognitiveController`:** Stateful multi-turn discourse & coreference rewriter (resolving English and Turkish anaphora/ordinals like `"why?"`, `"the second one"`, `"switch to dark mode"` across turns and restarts), verified recursive-descent math/unit/base solver, proactive web/computer/knowledge planner, compact per-turn tool schema builder, duplicate tool-call blocker, and post-generation repetition/markup verifier.
 
 ### `library04Kn0wledge` & Always-On Background ML (`src/knowledge/`, `data/library04Kn0wledge.ykb`)
 
@@ -131,8 +139,9 @@ A single `12.96 MB` immutable `mmap`-able binary archive (`L04K` v1, ~68× small
 
 ### Ephemeral Rendered HTML Popups (`src/popup/`, `build/yaver-popup`)
 
-- **48 KB** pure C++20 GTK3 + WebKitGTK 4.1 helper using `webkit_web_context_new_ephemeral()` (zero disk cache, cookies, IndexedDB, localStorage, or favicon files written to disk).
-- Framed anonymous-pipe IPC (`LOAD_HTML`, live `EVAL_JS`, `CLOSE`) with strict intersecting offline CSP and `about:blank`-only top-level navigation lockdown.
+- **64 KB** pure C++20 GTK3 + WebKitGTK 4.1 helper using `webkit_web_context_new_ephemeral()` (zero disk cache, cookies, IndexedDB, localStorage, or favicon files written to disk) with a lazy `--warm` hidden standby process for near-instant opens.
+- Bidirectional framed anonymous-pipe IPC (`LOAD_HTML`, live `EVAL_JS`, `CLOSE` -> `ACK`, `EVAL_RESULT`, `JS_ERROR`, `CLOSED`) with strict intersecting offline CSP (`connect-src 'none'`, single deduplicated policy) and `about:blank`-only top-level navigation lockdown.
+- Ships **18 curated offline studio tools** (including Scientific & Programmer Calculator, Data Chart Studio, SQL/JSON Table Lab, Offline JWT/Hash Inspector, SVG Diagram Studio, and Interactive Report Viewer) plus live read-only `~/.yuncomponents` HTML template integration, all styled in a light drafting-paper studio UI with YAVER's alien crest mark and dark toggle.
 - Stays open until closed; vanishes completely from RAM on close with **zero standalone files left on disk** unless the user explicitly asks to save (gated by the Permission Modal), while `JarvisMemory` preserves the full generated HTML code and metadata in `popup_history`.
 
 ### Live follow-ups and streaming (`src/app/yaver_app.cpp`)
@@ -215,11 +224,12 @@ Stored under `~/.local/share/yaver/docs/` (strictly sandboxed, append-only via `
 | Command | Arguments | Behavior |
 |---|---|---|
 | `/help` | — | Show command summary and keybindings |
-| `/kb` | `[stats\|search <q>\|read <id>\|templates [q]\|ml]` | Search, read, or inspect `library04Kn0wledge` & background ML supervisor |
-| `/popup` | `[list\|open <prompt/tpl>\|patch <js>\|close [id\|all]\|history\|templates]` | Manage ephemeral rendered HTML popups and curated/library templates |
-| `/cpu` | `[eco\|balanced\|turbo\|stats]` | Switch adaptive CPU/thread mode (`eco`, `balanced`, `turbo`) or inspect ComputePool |
+| `/kb` | `[stats\|search <q>\|read <id>\|templates [q]]` | Search, read, or inspect `library04Kn0wledge` & background ML supervisor |
+| `/yun` | `[status\|search [--online] [source] <q>\|read <source> <ref>]` | Strictly read-only, offline-first search/read across `yuncontext`, `yunusnotes`, `yunwiki`, `yuncomponents`, `yunskills`, and `library04k` |
+| `/popup` | `[list\|open <prompt/tpl>\|patch <id> <tweak>\|close <id>\|closeall]` | Manage ephemeral rendered HTML popups and 18 studio + live component templates |
+| `/cpu` | `[eco\|balanced\|turbo\|status]` | Switch adaptive CPU/thread mode (`eco`, `balanced`, `turbo`) or inspect ComputePool |
 | `/voice` | `[on\|off\|status]` | Toggle or inspect robotic English streaming TTS (persisted) |
-| `/loop` | `[auto\|1\|2]` | Set Looped Latent Core mode (persisted) |
+| `/loop` | `[auto\|1\|2\|3\|4]` | Set Looped Latent Core depth mode (`auto` adapts per-token up to `T=4`, persisted) |
 | `/lora` | `list\|auto\|set <name> <w>\|load <path>\|unload <name>` | Inspect, override (clamped `[0.0, 2.0]`), load, or unload `.ylora` adapters |
 | `/ml` | `list\|enable <name\|id>\|disable <name\|id>` | Inspect or toggle any of the 6 DynamicML plugins |
 | `/feedback` | `[source] [good\|bad]` | Inspect or rate the last eligible reply or its first offline reference |

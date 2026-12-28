@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cognition/ir.hpp"
 #include "ml/dynamic_ml.hpp"
 #include "model/compute_pool.hpp"
 #include "model/kv_ring.hpp"
@@ -35,8 +36,21 @@ struct SamplingParams {
     float repetition_penalty = 1.08f;
     int repeat_last_n = 64;
     int max_new_tokens = 256;
-    int force_loop_depth = 0; // 0 = auto (NeuralEngine + ChaosDetector), 1 or 2 = forced
+    int force_loop_depth = 0; // 0 = auto (NeuralEngine + ChaosDetector), 1..4 = forced
     uint64_t seed = 0;        // 0 = nondeterministic
+    float min_p = 0.05f;                   // 0 disables
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    float dry_multiplier = 0.8f;           // 0 disables
+    float dry_base = 1.75f;
+    int dry_allowed_length = 2;
+    float dola_alpha = 0.0f;               // 0 disables; >0 enables sparse top-64 APC-DoLa (final vs pre-loop h13)
+    bool adaptive_entropy_sampling = true; // subtle Entropix modulation when temperature > 0
+    bool enable_repetition_watchdog = true;
+    int max_loop_depth = 4;                // force_loop_depth supports 0=auto, 1..4
+    bool enable_speculative_lookup = true; // lossless prompt/n-gram lookup speculative decoding
+    int speculative_draft_tokens = 4;      // 0..4
+    bool enable_evc_loop = true;           // Expected-Value-of-Computation adaptive L1/L2 depth
 };
 
 struct EngineConfig {
@@ -70,6 +84,14 @@ struct EngineTelemetry {
     float effective_temperature = 0.0f;
     float effective_top_p = 0.0f;
     float avg_token_entropy = 0.0f;
+    float avg_loop_depth = 1.0f;
+    float avg_varentropy = 0.0f;
+    uint32_t dola_triggers = 0;
+    uint32_t loop_reverts = 0;
+    float avg_top1_margin = 1.0f;
+    uint32_t speculative_drafted = 0;
+    uint32_t speculative_accepted = 0;
+    uint32_t forced_grammar_tokens = 0;
 };
 
 struct EngineInspectInfo {
@@ -114,12 +136,16 @@ struct GenerateRequest {
     std::function<bool(std::string_view utf8_chunk, int32_t token_id)> on_token;
     // Optional cooperative abort check polled before prefill, between prefill layers, and during decode.
     std::function<bool()> should_abort;
+    cognition::ILogitConstraint* logit_constraint = nullptr; // optional grammar/JSON constraint
+    std::array<float, 4> prefill_lora_weights{};
+    bool has_prefill_lora_weights = false;
 };
 
 struct GenerateResult {
     std::string text;
     std::vector<int32_t> generated_tokens;
     bool stopped_on_eos = false;
+    bool stopped_on_repetition = false;
     bool aborted = false;
     bool prefill_aborted = false;
     EngineTelemetry telemetry;
@@ -176,9 +202,13 @@ public:
         friend class YaverModelEngine;
         ContinuousKvRing::Checkpoint kv;
         std::vector<int32_t> recent;
-        std::vector<float> pooled, accum;
+        std::vector<float> pooled, accum, h_pre_loop;
         uint64_t pooled_count = 0;
         float loop_ema = 0;
+        float recent_varentropy = 0.0f;
+        float recent_top1_margin = 1.0f;
+        float last_repetition_ratio = 0.0f;
+        bool has_pre_loop = false;
         EngineTelemetry telemetry;
         std::vector<LoraStatus> adapters;
     };
@@ -209,6 +239,14 @@ public:
                          const std::vector<int32_t>& recent_tokens,
                          float repetition_penalty, int repeat_last_n,
                          std::mt19937_64& rng, float* entropy_out = nullptr) const;
+
+    // Extended SOTA sampler (Min-P, frequency/presence, DRY, Entropix modulation, raw entropy+varentropy).
+    int32_t sample_token_ex(float* logits, const SamplingParams& sp,
+                            float eff_temp, float eff_top_p,
+                            const std::vector<int32_t>& recent_tokens,
+                            std::mt19937_64& rng,
+                            float* raw_entropy_out = nullptr,
+                            float* raw_varentropy_out = nullptr) const;
 
 private:
     struct RawTensor {
@@ -249,12 +287,20 @@ private:
     void allocate_scratch();
     void compute_attention_single(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos,
                                   float* q_buf, float* out_buf, int num_threads);
+    bool apply_sparse_apc_dola(float* logits, float alpha);
     void run_layer(uint32_t layer_idx, uint32_t kv_slot, int64_t logical_pos,
-                   const ActiveLoraView& active_loras);
+                   const ActiveLoraView& active_loras, bool overwrite_last = false);
     void run_layer_batch(uint32_t layer_idx, uint32_t kv_slot, int64_t pos_start, int batch_size,
                          const ActiveLoraView& active_loras);
     const float* forward_token_with_loras(int32_t token_id, int loop_depth, bool compute_logits,
                                           const ActiveLoraView& active_loras);
+    bool run_chunk_hidden(const int32_t* token_ids, int chunk, int loop_depth,
+                          const ActiveLoraView& active_loras,
+                          const std::function<bool()>* should_abort = nullptr,
+                          bool* aborted_out = nullptr);
+    bool forward_tokens_batch_all_logits(const int32_t* token_ids, int batch_size,
+                                         int loop_depth, const ActiveLoraView& active_loras,
+                                         float* all_logits_out);
     const float* forward_tokens_batch_with_loras(const int32_t* token_ids, int batch_size,
                                                  int loop_depth, bool compute_last_logits,
                                                  const ActiveLoraView& active_loras,
@@ -291,6 +337,9 @@ private:
     std::vector<float> h_norm_;
     std::vector<float> h_0_;
     std::vector<float> h_ref_;
+    std::vector<float> h_pre_loop_;
+    std::vector<float> q_sink_;
+    std::vector<float> h_cand_;
     std::vector<float> bridge_mid_;
     std::vector<float> q_;
     std::vector<float> k_;
@@ -307,6 +356,8 @@ private:
     std::vector<float> ffn_mid_;
     std::vector<float> proj_tmp_;
     std::vector<float> logits_;
+    std::vector<float> dola_h_norm_;
+    std::vector<BlockQ8_0> dola_x_q8_;
     std::vector<float> pooled_hidden_;
     std::vector<float> pooled_accum_;
     uint64_t pooled_count_ = 0;
@@ -316,6 +367,11 @@ private:
     std::vector<BlockQ8_0> lora_scratch_q8_;
     std::vector<int32_t> recent_tokens_;
     float recent_loop_ema_ = 0.0f;
+    float recent_varentropy_ = 0.0f;
+    float recent_top1_margin_ = 1.0f;
+    float last_repetition_ratio_ = 0.0f;
+    bool has_pre_loop_ = false;
+    int last_loop_depth_ = 1;
 
     // Precomputed RoPE table, precomputed tanh(gate_alpha), and batched prefill scratch
     quant::RopeTable rope_table_;
@@ -324,6 +380,7 @@ private:
     std::vector<float> h_norm_batch_;
     std::vector<float> h_0_batch_;
     std::vector<float> q_batch_;
+    std::vector<float> q_sink_batch_;
     std::vector<float> k_batch_;
     std::vector<float> v_batch_;
     std::vector<float> attn_out_batch_;
@@ -333,7 +390,10 @@ private:
     std::vector<float> proj_tmp_batch_;
     std::vector<BlockQ8_0> x_q8_batch_;
     std::vector<BlockQ8_0> ffn_q8_batch_;
+    std::vector<float> spec_logits_;
     mutable std::vector<std::pair<float, int32_t>> sample_cand_;
+    mutable std::vector<int32_t> sample_rep_buf_;
+    mutable std::vector<std::pair<int32_t, int>> sample_dry_hits_;
 };
 
 } // namespace yaver

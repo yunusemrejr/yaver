@@ -26,7 +26,13 @@ enum class FrameType : uint8_t {
     LOAD_HTML = 1,
     EVAL_JS = 2,
     CLOSE = 3,
+    ACK = 4,
+    EVAL_RESULT = 5,
+    JS_ERROR = 6,
+    CLOSED = 7,
 };
+
+inline constexpr uint32_t kMaxResponsePayloadBytes = 64u * 1024u; // 64 KiB cap for helper -> manager frames
 
 struct FrameHeader {
     char magic[4];
@@ -78,10 +84,22 @@ inline uint32_t read_u32_le(const uint8_t* src) noexcept {
            (static_cast<uint32_t>(src[3]) << 24);
 }
 
+inline bool is_request_frame_type(FrameType t) noexcept {
+    return t == FrameType::LOAD_HTML ||
+           t == FrameType::EVAL_JS ||
+           t == FrameType::CLOSE;
+}
+
+inline bool is_response_frame_type(FrameType t) noexcept {
+    return t == FrameType::ACK ||
+           t == FrameType::EVAL_RESULT ||
+           t == FrameType::JS_ERROR ||
+           t == FrameType::CLOSED;
+}
+
 inline bool is_valid_frame_type(uint8_t raw) noexcept {
-    return raw == static_cast<uint8_t>(FrameType::LOAD_HTML) ||
-           raw == static_cast<uint8_t>(FrameType::EVAL_JS) ||
-           raw == static_cast<uint8_t>(FrameType::CLOSE);
+    return raw >= static_cast<uint8_t>(FrameType::LOAD_HTML) &&
+           raw <= static_cast<uint8_t>(FrameType::CLOSED);
 }
 
 inline std::string encode_frame(FrameType type, std::string_view payload) {
@@ -245,6 +263,40 @@ inline size_t skip_raw_text_element(std::string_view html, size_t after_open, st
     return html.size();
 }
 
+// Skips nested <template>...</template> elements whose contents are inert and cannot apply CSP.
+inline size_t skip_template_element(std::string_view html, size_t after_open) noexcept {
+    int depth = 1;
+    for (size_t i = after_open; i < html.size();) {
+        if (html[i] != '<') {
+            ++i;
+            continue;
+        }
+        const std::string_view rem = html.substr(i);
+        if (rem.starts_with("<!--")) {
+            const size_t close = rem.find("-->", 4);
+            if (close == std::string_view::npos) return html.size();
+            i += close + 3;
+            continue;
+        }
+        if (istarts_with_ascii(rem, "<template") && rem.size() > 9 && is_tag_delim(rem[9])) {
+            const size_t end = skip_tag_end(html, i);
+            if (end == std::string_view::npos) return html.size();
+            if (!is_self_closing_tag(html.substr(i, end - i))) ++depth;
+            i = end;
+            continue;
+        }
+        if (istarts_with_ascii(rem, "</template") && rem.size() > 10 && is_tag_delim(rem[10])) {
+            const size_t end = skip_tag_end(html, i);
+            if (end == std::string_view::npos) return html.size();
+            if (--depth == 0) return end;
+            i = end;
+            continue;
+        }
+        ++i;
+    }
+    return html.size();
+}
+
 struct AttrResult {
     bool found = false;
     std::string_view value;
@@ -334,6 +386,73 @@ inline std::string inject_strict_offline_csp(std::string_view html) {
             const std::string_view tag = html.substr(i, end - i);
             i = detail::is_self_closing_tag(tag) ? end : detail::skip_raw_text_element(html, end, "</style");
             continue;
+        }
+        // Skip RCDATA, raw-text, and inert <template> elements so fake CSP tags inside them
+        // (e.g. <title><meta ...></title>, <textarea>, <template>) can never suppress injection.
+        if (detail::istarts_with_ascii(rem, "<title") &&
+            rem.size() > 6 && detail::is_tag_delim(rem[6])) {
+            const size_t end = detail::skip_tag_end(html, i);
+            if (end == std::string_view::npos) break;
+            const std::string_view tag = html.substr(i, end - i);
+            i = detail::is_self_closing_tag(tag) ? end : detail::skip_raw_text_element(html, end, "</title");
+            continue;
+        }
+        if (detail::istarts_with_ascii(rem, "<textarea") &&
+            rem.size() > 9 && detail::is_tag_delim(rem[9])) {
+            const size_t end = detail::skip_tag_end(html, i);
+            if (end == std::string_view::npos) break;
+            // In HTML5, <textarea> implicitly terminates <head>.
+            in_head = false;
+            const std::string_view tag = html.substr(i, end - i);
+            i = detail::is_self_closing_tag(tag) ? end : detail::skip_raw_text_element(html, end, "</textarea");
+            continue;
+        }
+        if (detail::istarts_with_ascii(rem, "<template") &&
+            rem.size() > 9 && detail::is_tag_delim(rem[9])) {
+            const size_t end = detail::skip_tag_end(html, i);
+            if (end == std::string_view::npos) break;
+            const std::string_view tag = html.substr(i, end - i);
+            i = detail::is_self_closing_tag(tag) ? end : detail::skip_template_element(html, end);
+            continue;
+        }
+        if (detail::istarts_with_ascii(rem, "<xmp") &&
+            rem.size() > 4 && detail::is_tag_delim(rem[4])) {
+            const size_t end = detail::skip_tag_end(html, i);
+            if (end == std::string_view::npos) break;
+            in_head = false;
+            const std::string_view tag = html.substr(i, end - i);
+            i = detail::is_self_closing_tag(tag) ? end : detail::skip_raw_text_element(html, end, "</xmp");
+            continue;
+        }
+        if (detail::istarts_with_ascii(rem, "<noembed") &&
+            rem.size() > 8 && detail::is_tag_delim(rem[8])) {
+            const size_t end = detail::skip_tag_end(html, i);
+            if (end == std::string_view::npos) break;
+            in_head = false;
+            const std::string_view tag = html.substr(i, end - i);
+            i = detail::is_self_closing_tag(tag) ? end : detail::skip_raw_text_element(html, end, "</noembed");
+            continue;
+        }
+        if (detail::istarts_with_ascii(rem, "<noframes") &&
+            rem.size() > 9 && detail::is_tag_delim(rem[9])) {
+            const size_t end = detail::skip_tag_end(html, i);
+            if (end == std::string_view::npos) break;
+            in_head = false;
+            const std::string_view tag = html.substr(i, end - i);
+            i = detail::is_self_closing_tag(tag) ? end : detail::skip_raw_text_element(html, end, "</noframes");
+            continue;
+        }
+        if (detail::istarts_with_ascii(rem, "<noscript") &&
+            rem.size() > 9 && detail::is_tag_delim(rem[9])) {
+            const size_t end = detail::skip_tag_end(html, i);
+            if (end == std::string_view::npos) break;
+            const std::string_view tag = html.substr(i, end - i);
+            i = detail::is_self_closing_tag(tag) ? end : detail::skip_raw_text_element(html, end, "</noscript");
+            continue;
+        }
+        if (detail::istarts_with_ascii(rem, "<plaintext") &&
+            rem.size() > 10 && detail::is_tag_delim(rem[10])) {
+            break;
         }
         if (detail::istarts_with_ascii(rem, "<meta") &&
             rem.size() > 5 && detail::is_tag_delim(rem[5])) {

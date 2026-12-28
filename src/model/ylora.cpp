@@ -70,6 +70,179 @@ float clamp_weight(float w) noexcept {
     return std::clamp(w, -4.0f, 4.0f);
 }
 
+inline bool is_router_delim(char c) noexcept {
+    return c == '_' || c == '-' || c == '.' || c == '/' || c == ' ';
+}
+
+// Local exact Q8_0 x F32 prefix dot product (avoids F32 mid requantization and
+// skips zero-padded trailing columns, e.g. rank=16 inside a 32-col Q8_0 block).
+inline float dot_q8_f32_prefix_avx2(const BlockQ8_0* b_blocks, const float* x_f32,
+                                    int active_cols) noexcept {
+    if (!b_blocks || !x_f32 || active_cols <= 0) return 0.0f;
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const int full_blocks = active_cols >> 5;
+    const int rem = active_cols & 31;
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+
+    for (int bi = 0; bi < full_blocks; ++bi) {
+        const __m256 vd = _mm256_set1_ps(_cvtsh_ss(b_blocks[bi].d));
+        const int8_t* qs = b_blocks[bi].qs;
+        const float* xp = x_f32 + (bi << 5);
+
+        const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs))));
+        const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8))));
+        const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 16))));
+        const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24))));
+
+        const __m256 bsum0 = _mm256_fmadd_ps(
+            q0, _mm256_loadu_ps(xp),
+            _mm256_mul_ps(q1, _mm256_loadu_ps(xp + 8)));
+        const __m256 bsum1 = _mm256_fmadd_ps(
+            q2, _mm256_loadu_ps(xp + 16),
+            _mm256_mul_ps(q3, _mm256_loadu_ps(xp + 24)));
+        acc0 = _mm256_fmadd_ps(vd, bsum0, acc0);
+        acc1 = _mm256_fmadd_ps(vd, bsum1, acc1);
+    }
+
+    __m256 sum_v = _mm256_add_ps(acc0, acc1);
+    float tail = 0.0f;
+    if (rem > 0) {
+        const BlockQ8_0& blk = b_blocks[full_blocks];
+        const float d = _cvtsh_ss(blk.d);
+        const __m256 vd = _mm256_set1_ps(d);
+        const int8_t* qs = blk.qs;
+        const float* xp = x_f32 + (full_blocks << 5);
+        __m256 racc = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= rem; i += 8) {
+            const __m256 qv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + i))));
+            racc = _mm256_fmadd_ps(qv, _mm256_loadu_ps(xp + i), racc);
+        }
+        if (i < rem) {
+            float tsum = 0.0f;
+            for (; i < rem; ++i) {
+                tsum += static_cast<float>(qs[i]) * xp[i];
+            }
+            tail = d * tsum;
+        }
+        sum_v = _mm256_fmadd_ps(vd, racc, sum_v);
+    }
+
+    const __m128 hi = _mm256_extractf128_ps(sum_v, 1);
+    const __m128 lo = _mm256_castps256_ps128(sum_v);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s) + tail;
+#else
+    float total = 0.0f;
+    int col = 0;
+    while (col < active_cols) {
+        const BlockQ8_0& blk = b_blocks[col >> 5];
+        const float d = yvr_f16_to_f32(blk.d);
+        const int end = std::min(active_cols - col, 32);
+        float bsum = 0.0f;
+        for (int i = 0; i < end; ++i) {
+            bsum += static_cast<float>(blk.qs[i]) * x_f32[col + i];
+        }
+        total += d * bsum;
+        col += 32;
+    }
+    return total;
+#endif
+}
+
+struct PreparedLoraProj {
+    const LoraMatrixRef* A = nullptr;
+    const void* b_data = nullptr;
+    uint32_t b_dtype = 0;
+    uint32_t rank = 0;
+    int nb_r = 0;
+    float eff_scale = 0.0f;
+    size_t mid_offset = 0;
+};
+
+inline bool prepare_lora_proj(const ActiveLoraItem& item, uint32_t layer, LoraProjId proj,
+                              const BlockQ8_0* x_q8, const float* x_f32,
+                              int in_dim, int out_dim, size_t max_rank,
+                              PreparedLoraProj& out) noexcept {
+    if (!item.adapter || out_dim <= 0) return false;
+    const LoraProjPair* pair = item.adapter->get(layer, proj);
+    if (!pair) return false;
+    const auto& A = pair->A;
+    const auto& B = pair->B;
+    const uint32_t rank = A.rows;
+    if (rank == 0 || (max_rank > 0 && rank > max_rank) ||
+        B.cols != rank ||
+        A.cols != static_cast<uint32_t>(in_dim) ||
+        B.rows != static_cast<uint32_t>(out_dim)) {
+        return false;
+    }
+    const bool a_ok = (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0) && x_q8 != nullptr &&
+                       A.padded_cols >= A.cols && (A.padded_cols / 32u) > 0u) ||
+                      (A.dtype == static_cast<uint32_t>(YvrDType::F32) && x_f32 != nullptr);
+    if (!a_ok) return false;
+
+    int nb_r = 0;
+    if (B.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
+        nb_r = static_cast<int>(B.padded_cols / 32u);
+        if (nb_r <= 0 || B.padded_cols < rank) return false;
+    } else if (B.dtype != static_cast<uint32_t>(YvrDType::F32)) {
+        return false;
+    }
+
+    out.A = &A;
+    out.b_data = B.data;
+    out.b_dtype = B.dtype;
+    out.rank = rank;
+    out.nb_r = nb_r;
+    out.eff_scale = item.eff_scale;
+    out.mid_offset = 0;
+    return true;
+}
+
+inline void compute_scaled_mid(const PreparedLoraProj& p,
+                               const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                               float* mid_base) noexcept {
+    const auto& A = *p.A;
+    const uint32_t rank = p.rank;
+    const float eff_scale = p.eff_scale;
+    float* out_mid = mid_base + p.mid_offset;
+    if (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
+        const auto* a_blocks = static_cast<const BlockQ8_0*>(A.data);
+        const int nb_in = static_cast<int>(A.padded_cols / 32u);
+        const int a_dot_cols = static_cast<int>(A.padded_cols);
+        for (uint32_t r = 0; r < rank; ++r) {
+            out_mid[r] = eff_scale * quant::vec_dot_q8_0_q8_0(
+                a_blocks + static_cast<size_t>(r) * nb_in, x_q8, a_dot_cols);
+        }
+    } else {
+        const auto* a_f32 = static_cast<const float*>(A.data);
+        for (uint32_t r = 0; r < rank; ++r) {
+            out_mid[r] = eff_scale * quant::vec_dot_f32_avx2(
+                a_f32 + static_cast<size_t>(r) * in_dim, x_f32, in_dim);
+        }
+    }
+}
+
+inline float dot_b_row(const PreparedLoraProj& p, int o, const float* mid_base) noexcept {
+    const float* mid = mid_base + p.mid_offset;
+    if (p.b_dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
+        const auto* b_blocks = static_cast<const BlockQ8_0*>(p.b_data);
+        return dot_q8_f32_prefix_avx2(
+            b_blocks + static_cast<size_t>(o) * p.nb_r, mid, static_cast<int>(p.rank));
+    }
+    const auto* b_f32 = static_cast<const float*>(p.b_data);
+    return quant::vec_dot_f32_avx2(
+        b_f32 + static_cast<size_t>(o) * p.rank, mid, static_cast<int>(p.rank));
+}
+
 } // namespace
 
 YloraAdapter::~YloraAdapter() {
@@ -271,28 +444,40 @@ const LoraProjPair* YloraAdapter::get(uint32_t layer, LoraProjId proj) const noe
 }
 
 int DynamicLoraBank::classify_router_slot(std::string_view name) noexcept {
+    bool s0 = false;
+    bool s1 = false;
+    bool s2 = false;
+    bool s3 = false;
+
     const std::string low = to_lower(name);
-    if (low.find("tool") != std::string::npos || low.find("agent") != std::string::npos ||
-        low.find("json") != std::string::npos) {
-        return 0;
+    size_t i = 0;
+    while (i < low.size()) {
+        while (i < low.size() && is_router_delim(low[i])) ++i;
+        const size_t start = i;
+        while (i < low.size() && !is_router_delim(low[i])) ++i;
+        if (i == start) continue;
+
+        const std::string_view tok(low.data() + start, i - start);
+        if (tok == "tools" || tok == "tool" || tok == "agent" || tok == "json") {
+            s0 = true;
+        } else if (tok == "code" || tok == "coding" || tok == "cpp") {
+            s1 = true;
+        } else if (tok == "tr" || tok == "turkish" || tok == "multilingual" || tok == "lang") {
+            s2 = true;
+        } else if (tok == "verify" || tok == "logic" || tok == "math" || tok == "reasoning") {
+            s3 = true;
+        }
     }
-    if (low.find("code") != std::string::npos || low.find("cpp") != std::string::npos ||
-        low.find("prog") != std::string::npos) {
-        return 1;
-    }
-    if (low.find("multi") != std::string::npos || low.find("tr") != std::string::npos ||
-        low.find("turk") != std::string::npos || low.find("lang") != std::string::npos) {
-        return 2;
-    }
-    if (low.find("verif") != std::string::npos || low.find("reason") != std::string::npos ||
-        low.find("math") != std::string::npos || low.find("logic") != std::string::npos) {
-        return 3;
-    }
+
+    if (s0) return 0;
+    if (s1) return 1;
+    if (s2) return 2;
+    if (s3) return 3;
     return -1;
 }
 
 bool DynamicLoraBank::load_adapter(const std::string& path, std::string* err) {
-    auto adapter = std::make_unique<YloraAdapter>();
+    auto adapter = std::make_shared<YloraAdapter>();
     if (!adapter->load(path, err)) return false;
 
     std::lock_guard<std::mutex> lock(mu_);
@@ -396,9 +581,19 @@ bool DynamicLoraBank::set_weight(std::string_view name, float weight) {
 
 void DynamicLoraBank::set_auto_weights(const std::array<float, 4>& router_weights) {
     std::lock_guard<std::mutex> lock(mu_);
+    std::array<int, 4> counts{};
+    for (const auto& s : slots_) {
+        if (s.adapter && s.router_slot >= 0 && s.router_slot < 4) {
+            ++counts[static_cast<size_t>(s.router_slot)];
+        }
+    }
     for (auto& s : slots_) {
-        if (s.router_slot >= 0 && s.router_slot < 4) {
-            s.auto_weight = clamp_weight(router_weights[static_cast<size_t>(s.router_slot)]);
+        if (s.adapter && s.router_slot >= 0 && s.router_slot < 4) {
+            const size_t idx = static_cast<size_t>(s.router_slot);
+            const int cnt = counts[idx];
+            if (cnt > 0) {
+                s.auto_weight = clamp_weight(router_weights[idx] / static_cast<float>(cnt));
+            }
         }
     }
 }
@@ -469,7 +664,7 @@ ActiveLoraView DynamicLoraBank::prepare_active_view(float min_weight) const {
 
         // Always keep explicit user overrides; apply sparse threshold to auto-routed adapters.
         if (s.overridden || aw >= min_weight) {
-            view.push_back(ActiveLoraItem{s.adapter.get(), eff_scale});
+            view.push_back(ActiveLoraItem{s.adapter, eff_scale});
         } else if (aw > best_abs_w) {
             best_abs_w = aw;
             best_fallback = &s;
@@ -480,7 +675,7 @@ ActiveLoraView DynamicLoraBank::prepare_active_view(float min_weight) const {
     if (view.empty() && best_fallback && best_fallback->adapter) {
         const float eff = best_fallback->effective_weight() * best_fallback->adapter->scale();
         if (std::fabs(eff) >= 1e-8f) {
-            view.push_back(ActiveLoraItem{best_fallback->adapter.get(), eff});
+            view.push_back(ActiveLoraItem{best_fallback->adapter, eff});
         }
     }
     return view;
@@ -492,70 +687,247 @@ void DynamicLoraBank::apply_delta_view(const ActiveLoraView& view, uint32_t laye
                                        float* scratch_mid, int scratch_cap,
                                        BlockQ8_0* scratch_mid_q8, int scratch_q8_cap,
                                        int num_threads) const {
-    if (view.empty() || !y || in_dim <= 0 || out_dim <= 0 || !scratch_mid || !scratch_mid_q8) return;
-    const int threads = yvr_clamp_threads(num_threads);
+    (void)scratch_mid;
+    (void)scratch_cap;
+    (void)scratch_mid_q8;
+    (void)scratch_q8_cap;
+    if (view.empty() || !y || in_dim <= 0 || out_dim <= 0) return;
+
+    constexpr size_t kInlineAdapters = 8;
+    constexpr size_t kInlineMidFloats = 256;
+
+    std::array<PreparedLoraProj, kInlineAdapters> stack_projs{};
+    std::vector<PreparedLoraProj> heap_projs;
+    size_t n_projs = 0;
+    size_t total_mid = 0;
 
     for (const auto& item : view) {
-        if (!item.adapter) continue;
-        const LoraProjPair* pair = item.adapter->get(layer, proj);
-        if (!pair) continue;
-
-        const auto& A = pair->A;
-        const auto& B = pair->B;
-        const uint32_t rank = A.rows;
-        if (rank == 0 || B.cols != rank || A.cols != static_cast<uint32_t>(in_dim) ||
-            B.rows != static_cast<uint32_t>(out_dim)) {
+        PreparedLoraProj p{};
+        if (!prepare_lora_proj(item, layer, proj, x_q8, x_f32, in_dim, out_dim, 0, p)) {
             continue;
         }
-        const int padded_rank = static_cast<int>(B.padded_cols);
-        if (padded_rank > scratch_cap || (padded_rank / 32) > scratch_q8_cap) continue;
-
-        const float eff_scale = item.eff_scale;
-
-        // Step 1: mid = A * x  (rank is small, e.g. 16)
-        if (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0) && x_q8) {
-            const auto* a_blocks = static_cast<const BlockQ8_0*>(A.data);
-            const int nb_in = static_cast<int>(A.padded_cols / 32u);
-            const int a_dot_cols = static_cast<int>(A.padded_cols);
-            for (uint32_t r = 0; r < rank; ++r) {
-                scratch_mid[r] = quant::vec_dot_q8_0_q8_0(
-                    a_blocks + static_cast<size_t>(r) * nb_in, x_q8, a_dot_cols);
-            }
-        } else if (A.dtype == static_cast<uint32_t>(YvrDType::F32) && x_f32) {
-            const auto* a_f32 = static_cast<const float*>(A.data);
-            for (uint32_t r = 0; r < rank; ++r) {
-                scratch_mid[r] = quant::vec_dot_f32_avx2(
-                    a_f32 + static_cast<size_t>(r) * in_dim, x_f32, in_dim);
-            }
+        p.mid_offset = total_mid;
+        total_mid += p.rank;
+        if (heap_projs.empty() && n_projs < kInlineAdapters) {
+            stack_projs[n_projs++] = p;
         } else {
-            continue;
-        }
-
-        // Step 2: y += eff_scale * B * mid (ComputePool parallel across out_dim)
-        const int eff_threads = (out_dim >= 256) ? threads : 1;
-        if (B.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
-            for (int r = static_cast<int>(rank); r < padded_rank; ++r) {
-                scratch_mid[r] = 0.0f;
+            if (heap_projs.empty()) {
+                heap_projs.reserve(view.size());
+                heap_projs.insert(heap_projs.end(), stack_projs.begin(), stack_projs.begin() + n_projs);
             }
-            quant::quantize_row_q8_0(scratch_mid, scratch_mid_q8, padded_rank);
-            const auto* b_blocks = static_cast<const BlockQ8_0*>(B.data);
-            const int nb_r = padded_rank / 32;
-            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
-                for (int o = o_begin; o < o_end; ++o) {
-                    y[o] += eff_scale * quant::vec_dot_q8_0_q8_0(
-                        b_blocks + static_cast<size_t>(o) * nb_r, scratch_mid_q8, padded_rank);
-                }
-            });
-        } else if (B.dtype == static_cast<uint32_t>(YvrDType::F32)) {
-            const auto* b_f32 = static_cast<const float*>(B.data);
-            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
-                for (int o = o_begin; o < o_end; ++o) {
-                    y[o] += eff_scale * quant::vec_dot_f32_avx2(
-                        b_f32 + static_cast<size_t>(o) * rank, scratch_mid, static_cast<int>(rank));
-                }
-            });
+            heap_projs.push_back(p);
+            ++n_projs;
         }
     }
+    if (n_projs == 0) return;
+
+    PreparedLoraProj* projs = heap_projs.empty() ? stack_projs.data() : heap_projs.data();
+
+    std::array<float, kInlineMidFloats> stack_mid{};
+    std::vector<float> heap_mid;
+    float* mid_base = stack_mid.data();
+    if (total_mid > kInlineMidFloats) {
+        heap_mid.resize(total_mid);
+        mid_base = heap_mid.data();
+    }
+
+    for (size_t i = 0; i < n_projs; ++i) {
+        compute_scaled_mid(projs[i], x_q8, x_f32, in_dim, mid_base);
+    }
+
+    const int threads = yvr_clamp_threads(num_threads);
+    const int eff_threads = (out_dim >= 256) ? threads : 1;
+    ComputePool::global().parallel_for(out_dim, eff_threads,
+        [projs, n_projs, mid_base, y](int o_begin, int o_end) noexcept {
+        for (int o = o_begin; o < o_end; ++o) {
+            float acc = 0.0f;
+            for (size_t i = 0; i < n_projs; ++i) {
+                acc += dot_b_row(projs[i], o, mid_base);
+            }
+            y[o] += acc;
+        }
+    });
+}
+
+void DynamicLoraBank::apply_delta_view_qkv(const ActiveLoraView& view, uint32_t layer,
+                                           const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                                           float* q, int q_dim, float* k, int kv_dim,
+                                           float* v, int kv_dim2,
+                                           int num_threads) const {
+    if (view.empty() || in_dim <= 0) return;
+    const bool q_ok = (q != nullptr && q_dim > 0);
+    const bool k_ok = (k != nullptr && kv_dim > 0);
+    const bool v_ok = (v != nullptr && kv_dim2 > 0);
+    if (!q_ok && !k_ok && !v_ok) return;
+
+    constexpr size_t kInlineAdapters = 8;
+    constexpr size_t kInlineMidFloats = 384;
+
+    std::array<PreparedLoraProj, kInlineAdapters> sq{}, sk{}, sv{};
+    std::vector<PreparedLoraProj> hq, hk, hv;
+    size_t n_q = 0, n_k = 0, n_v = 0;
+    size_t total_mid = 0;
+
+    auto push_proj = [&](std::array<PreparedLoraProj, kInlineAdapters>& sarr,
+                         std::vector<PreparedLoraProj>& hvec,
+                         size_t& count,
+                         const ActiveLoraItem& item,
+                         LoraProjId pid,
+                         int odim) {
+        PreparedLoraProj p{};
+        if (!prepare_lora_proj(item, layer, pid, x_q8, x_f32, in_dim, odim, 0, p)) return;
+        p.mid_offset = total_mid;
+        total_mid += p.rank;
+        if (hvec.empty() && count < kInlineAdapters) {
+            sarr[count++] = p;
+        } else {
+            if (hvec.empty()) {
+                hvec.reserve(view.size());
+                hvec.insert(hvec.end(), sarr.begin(), sarr.begin() + count);
+            }
+            hvec.push_back(p);
+            ++count;
+        }
+    };
+
+    for (const auto& item : view) {
+        if (q_ok) push_proj(sq, hq, n_q, item, LoraProjId::Q, q_dim);
+        if (k_ok) push_proj(sk, hk, n_k, item, LoraProjId::K, kv_dim);
+        if (v_ok) push_proj(sv, hv, n_v, item, LoraProjId::V, kv_dim2);
+    }
+    if (n_q == 0 && n_k == 0 && n_v == 0) return;
+
+    PreparedLoraProj* qp = hq.empty() ? sq.data() : hq.data();
+    PreparedLoraProj* kp = hk.empty() ? sk.data() : hk.data();
+    PreparedLoraProj* vp = hv.empty() ? sv.data() : hv.data();
+
+    std::array<float, kInlineMidFloats> stack_mid{};
+    std::vector<float> heap_mid;
+    float* mid_base = stack_mid.data();
+    if (total_mid > kInlineMidFloats) {
+        heap_mid.resize(total_mid);
+        mid_base = heap_mid.data();
+    }
+
+    for (size_t i = 0; i < n_q; ++i) compute_scaled_mid(qp[i], x_q8, x_f32, in_dim, mid_base);
+    for (size_t i = 0; i < n_k; ++i) compute_scaled_mid(kp[i], x_q8, x_f32, in_dim, mid_base);
+    for (size_t i = 0; i < n_v; ++i) compute_scaled_mid(vp[i], x_q8, x_f32, in_dim, mid_base);
+
+    const int q_len = q_ok ? q_dim : 0;
+    const int k_len = k_ok ? kv_dim : 0;
+    const int v_len = v_ok ? kv_dim2 : 0;
+    const int q_end = q_len;
+    const int k_end = q_len + k_len;
+    const int total_out = q_len + k_len + v_len;
+    const int threads = yvr_clamp_threads(num_threads);
+    const int eff_threads = (total_out >= 256) ? threads : 1;
+
+    ComputePool::global().parallel_for(total_out, eff_threads,
+        [qp, n_q, kp, n_k, vp, n_v, mid_base, q, k, v, q_end, k_end](int idx_begin, int idx_end) noexcept {
+        if (n_q > 0 && idx_begin < q_end) {
+            const int end = std::min(idx_end, q_end);
+            for (int o = idx_begin; o < end; ++o) {
+                float acc = 0.0f;
+                for (size_t i = 0; i < n_q; ++i) acc += dot_b_row(qp[i], o, mid_base);
+                q[o] += acc;
+            }
+        }
+        if (n_k > 0 && idx_begin < k_end && idx_end > q_end) {
+            const int begin = std::max(idx_begin, q_end) - q_end;
+            const int end = std::min(idx_end, k_end) - q_end;
+            for (int o = begin; o < end; ++o) {
+                float acc = 0.0f;
+                for (size_t i = 0; i < n_k; ++i) acc += dot_b_row(kp[i], o, mid_base);
+                k[o] += acc;
+            }
+        }
+        if (n_v > 0 && idx_end > k_end) {
+            const int begin = std::max(idx_begin, k_end) - k_end;
+            const int end = idx_end - k_end;
+            for (int o = begin; o < end; ++o) {
+                float acc = 0.0f;
+                for (size_t i = 0; i < n_v; ++i) acc += dot_b_row(vp[i], o, mid_base);
+                v[o] += acc;
+            }
+        }
+    });
+}
+
+void DynamicLoraBank::apply_delta_view_gate_up(const ActiveLoraView& view, uint32_t layer,
+                                               const BlockQ8_0* x_q8, const float* x_f32, int in_dim,
+                                               float* gate, float* up, int ffn_dim,
+                                               int num_threads) const {
+    if (view.empty() || in_dim <= 0 || ffn_dim <= 0) return;
+    const bool g_ok = (gate != nullptr);
+    const bool u_ok = (up != nullptr);
+    if (!g_ok && !u_ok) return;
+
+    constexpr size_t kInlineAdapters = 8;
+    constexpr size_t kInlineMidFloats = 256;
+
+    std::array<PreparedLoraProj, kInlineAdapters> sg{}, su{};
+    std::vector<PreparedLoraProj> hg, hu;
+    size_t n_g = 0, n_u = 0;
+    size_t total_mid = 0;
+
+    auto push_proj = [&](std::array<PreparedLoraProj, kInlineAdapters>& sarr,
+                         std::vector<PreparedLoraProj>& hvec,
+                         size_t& count,
+                         const ActiveLoraItem& item,
+                         LoraProjId pid) {
+        PreparedLoraProj p{};
+        if (!prepare_lora_proj(item, layer, pid, x_q8, x_f32, in_dim, ffn_dim, 0, p)) return;
+        p.mid_offset = total_mid;
+        total_mid += p.rank;
+        if (hvec.empty() && count < kInlineAdapters) {
+            sarr[count++] = p;
+        } else {
+            if (hvec.empty()) {
+                hvec.reserve(view.size());
+                hvec.insert(hvec.end(), sarr.begin(), sarr.begin() + count);
+            }
+            hvec.push_back(p);
+            ++count;
+        }
+    };
+
+    for (const auto& item : view) {
+        if (g_ok) push_proj(sg, hg, n_g, item, LoraProjId::GATE);
+        if (u_ok) push_proj(su, hu, n_u, item, LoraProjId::UP);
+    }
+    if (n_g == 0 && n_u == 0) return;
+
+    PreparedLoraProj* gp = hg.empty() ? sg.data() : hg.data();
+    PreparedLoraProj* up_p = hu.empty() ? su.data() : hu.data();
+
+    std::array<float, kInlineMidFloats> stack_mid{};
+    std::vector<float> heap_mid;
+    float* mid_base = stack_mid.data();
+    if (total_mid > kInlineMidFloats) {
+        heap_mid.resize(total_mid);
+        mid_base = heap_mid.data();
+    }
+
+    for (size_t i = 0; i < n_g; ++i) compute_scaled_mid(gp[i], x_q8, x_f32, in_dim, mid_base);
+    for (size_t i = 0; i < n_u; ++i) compute_scaled_mid(up_p[i], x_q8, x_f32, in_dim, mid_base);
+
+    const int threads = yvr_clamp_threads(num_threads);
+    const int eff_threads = (ffn_dim >= 256) ? threads : 1;
+    ComputePool::global().parallel_for(ffn_dim, eff_threads,
+        [gp, n_g, up_p, n_u, mid_base, gate, up](int o_begin, int o_end) noexcept {
+        for (int o = o_begin; o < o_end; ++o) {
+            if (n_g > 0) {
+                float acc = 0.0f;
+                for (size_t i = 0; i < n_g; ++i) acc += dot_b_row(gp[i], o, mid_base);
+                gate[o] += acc;
+            }
+            if (n_u > 0) {
+                float acc = 0.0f;
+                for (size_t i = 0; i < n_u; ++i) acc += dot_b_row(up_p[i], o, mid_base);
+                up[o] += acc;
+            }
+        }
+    });
 }
 
 void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_t layer, LoraProjId proj,
@@ -564,95 +936,109 @@ void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_
                                              float* y_batch, int out_dim,
                                              int num_threads) const {
     if (view.empty() || !y_batch || batch_size <= 0 || in_dim <= 0 || out_dim <= 0) return;
-    const int threads = yvr_clamp_threads(num_threads);
+
+    constexpr size_t kInlineAdapters = 8;
+    std::array<PreparedLoraProj, kInlineAdapters> stack_projs{};
+    std::vector<PreparedLoraProj> heap_projs;
+    size_t n_projs = 0;
+    size_t total_mid = 0;
 
     for (const auto& item : view) {
-        if (!item.adapter) continue;
-        const LoraProjPair* pair = item.adapter->get(layer, proj);
-        if (!pair) continue;
-
-        const auto& A = pair->A;
-        const auto& B = pair->B;
-        const uint32_t rank = A.rows;
-        if (rank == 0 || B.cols != rank || A.cols != static_cast<uint32_t>(in_dim) ||
-            B.rows != static_cast<uint32_t>(out_dim)) {
+        PreparedLoraProj p{};
+        if (!prepare_lora_proj(item, layer, proj, x_q8_batch, x_f32_batch, in_dim, out_dim, 1024, p)) {
             continue;
         }
-        const int padded_rank = static_cast<int>(B.padded_cols);
-        const int nb_r = padded_rank / 32;
-        if (padded_rank <= 0 || padded_rank > 1024) continue;
+        uint64_t a_mid_elems = 0;
+        if (!yvr_checked_mul_u64(static_cast<uint64_t>(batch_size), p.rank, a_mid_elems)) {
+            continue;
+        }
+        uint64_t new_total = 0;
+        if (!yvr_checked_add_u64(static_cast<uint64_t>(total_mid), a_mid_elems, new_total) ||
+            new_total > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            continue;
+        }
+        p.mid_offset = total_mid;
+        total_mid = static_cast<size_t>(new_total);
+        if (heap_projs.empty() && n_projs < kInlineAdapters) {
+            stack_projs[n_projs++] = p;
+        } else {
+            if (heap_projs.empty()) {
+                heap_projs.reserve(view.size());
+                heap_projs.insert(heap_projs.end(), stack_projs.begin(), stack_projs.begin() + n_projs);
+            }
+            heap_projs.push_back(p);
+            ++n_projs;
+        }
+    }
+    if (n_projs == 0) return;
 
-        const float eff_scale = item.eff_scale;
-        const size_t mid_elems = static_cast<size_t>(batch_size) * padded_rank;
-        thread_local std::vector<float> tl_mid;
-        thread_local std::vector<BlockQ8_0> tl_mid_q8;
-        if (tl_mid.size() < mid_elems) tl_mid.resize(mid_elems);
-        std::fill_n(tl_mid.data(), mid_elems, 0.0f);
+    PreparedLoraProj* projs = heap_projs.empty() ? stack_projs.data() : heap_projs.data();
 
-        // Step 1: mid[b, r] = A[r] . x[b] (shares A row across all batch_size tokens)
-        if (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0) && x_q8_batch) {
+    // Resolve TLS on the caller. Workers have their own (empty) scratch.
+    thread_local std::vector<float> tl_mid;
+    if (tl_mid.size() < total_mid) tl_mid.resize(total_mid);
+    float* mid_base = tl_mid.data();
+
+    // Step 1: scaled_mid[a][b, r] = eff_scale_a * (A_a[r] . x[b]) in exact F32
+    for (size_t ai = 0; ai < n_projs; ++ai) {
+        const PreparedLoraProj& p = projs[ai];
+        const auto& A = *p.A;
+        const uint32_t rank = p.rank;
+        const float eff_scale = p.eff_scale;
+        float* a_mid = mid_base + p.mid_offset;
+        if (A.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
             const auto* a_blocks = static_cast<const BlockQ8_0*>(A.data);
             const int nb_in = static_cast<int>(A.padded_cols / 32u);
             const int a_dot_cols = static_cast<int>(A.padded_cols);
             for (uint32_t r = 0; r < rank; ++r) {
                 const BlockQ8_0* a_row = a_blocks + static_cast<size_t>(r) * nb_in;
                 for (int b = 0; b < batch_size; ++b) {
-                    tl_mid[static_cast<size_t>(b) * padded_rank + r] =
-                        quant::vec_dot_q8_0_q8_0(a_row, x_q8_batch + static_cast<size_t>(b) * nb_in, a_dot_cols);
+                    a_mid[static_cast<size_t>(b) * rank + r] =
+                        eff_scale * quant::vec_dot_q8_0_q8_0(
+                            a_row, x_q8_batch + static_cast<size_t>(b) * nb_in, a_dot_cols);
                 }
             }
-        } else if (A.dtype == static_cast<uint32_t>(YvrDType::F32) && x_f32_batch) {
+        } else {
             const auto* a_f32 = static_cast<const float*>(A.data);
             for (uint32_t r = 0; r < rank; ++r) {
                 const float* a_row = a_f32 + static_cast<size_t>(r) * in_dim;
                 for (int b = 0; b < batch_size; ++b) {
-                    tl_mid[static_cast<size_t>(b) * padded_rank + r] =
-                        quant::vec_dot_f32_avx2(a_row, x_f32_batch + static_cast<size_t>(b) * in_dim, in_dim);
+                    a_mid[static_cast<size_t>(b) * rank + r] =
+                        eff_scale * quant::vec_dot_f32_avx2(
+                            a_row, x_f32_batch + static_cast<size_t>(b) * in_dim, in_dim);
                 }
             }
-        } else {
-            continue;
-        }
-
-        // Step 2: y[b, o] += eff_scale * B[o] . mid[b] (shares B[o] across all batch_size tokens, ComputePool over o)
-        const int eff_threads = (out_dim >= 256) ? threads : 1;
-        if (B.dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
-            const size_t q8_elems = static_cast<size_t>(batch_size) * nb_r;
-            if (tl_mid_q8.size() < q8_elems) tl_mid_q8.resize(q8_elems);
-            for (int b = 0; b < batch_size; ++b) {
-                quant::quantize_row_q8_0(tl_mid.data() + static_cast<size_t>(b) * padded_rank,
-                                         tl_mid_q8.data() + static_cast<size_t>(b) * nb_r,
-                                         padded_rank);
-            }
-            // Resolve TLS on the caller. Workers have their own (empty) scratch.
-            const auto* b_blocks = static_cast<const BlockQ8_0*>(B.data);
-            ComputePool::global().parallel_for(out_dim, eff_threads,
-                [&, mid = tl_mid_q8.data()](int o_begin, int o_end) noexcept {
-                for (int o = o_begin; o < o_end; ++o) {
-                    const BlockQ8_0* b_row = b_blocks + static_cast<size_t>(o) * nb_r;
-                    for (int b = 0; b < batch_size; ++b) {
-                        y_batch[static_cast<size_t>(b) * out_dim + o] +=
-                            eff_scale * quant::vec_dot_q8_0_q8_0(
-                                            b_row, mid + static_cast<size_t>(b) * nb_r, padded_rank);
-                    }
-                }
-            });
-        } else if (B.dtype == static_cast<uint32_t>(YvrDType::F32)) {
-            const auto* b_f32 = static_cast<const float*>(B.data);
-            ComputePool::global().parallel_for(out_dim, eff_threads,
-                [&, mid = tl_mid.data()](int o_begin, int o_end) noexcept {
-                for (int o = o_begin; o < o_end; ++o) {
-                    const float* b_row = b_f32 + static_cast<size_t>(o) * rank;
-                    for (int b = 0; b < batch_size; ++b) {
-                        y_batch[static_cast<size_t>(b) * out_dim + o] +=
-                            eff_scale * quant::vec_dot_f32_avx2(
-                                            b_row, mid + static_cast<size_t>(b) * padded_rank,
-                                            static_cast<int>(rank));
-                    }
-                }
-            });
         }
     }
+
+    // Step 2: Single fused parallel_for over out_dim across ALL active adapters x ALL batch tokens
+    const int threads = yvr_clamp_threads(num_threads);
+    const int eff_threads = (out_dim >= 256) ? threads : 1;
+    ComputePool::global().parallel_for(out_dim, eff_threads,
+        [projs, n_projs, mid_base, batch_size, out_dim, y_batch](int o_begin, int o_end) noexcept {
+        for (int o = o_begin; o < o_end; ++o) {
+            for (size_t ai = 0; ai < n_projs; ++ai) {
+                const PreparedLoraProj& p = projs[ai];
+                const int rank = static_cast<int>(p.rank);
+                const float* a_mid = mid_base + p.mid_offset;
+                if (p.b_dtype == static_cast<uint32_t>(YvrDType::Q8_0)) {
+                    const BlockQ8_0* b_row = static_cast<const BlockQ8_0*>(p.b_data) +
+                                             static_cast<size_t>(o) * p.nb_r;
+                    for (int b = 0; b < batch_size; ++b) {
+                        y_batch[static_cast<size_t>(b) * out_dim + o] +=
+                            dot_q8_f32_prefix_avx2(b_row, a_mid + static_cast<size_t>(b) * rank, rank);
+                    }
+                } else {
+                    const float* b_row = static_cast<const float*>(p.b_data) +
+                                         static_cast<size_t>(o) * rank;
+                    for (int b = 0; b < batch_size; ++b) {
+                        y_batch[static_cast<size_t>(b) * out_dim + o] +=
+                            quant::vec_dot_f32_avx2(b_row, a_mid + static_cast<size_t>(b) * rank, rank);
+                    }
+                }
+            }
+        }
+    });
 }
 
 void DynamicLoraBank::apply_delta(uint32_t layer, LoraProjId proj,

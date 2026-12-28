@@ -25,7 +25,11 @@ LIB_SRCS  := $(filter-out $(MAIN_SRC) $(POPUP_SRC),$(ALL_SRCS))
 LIB_OBJS  := $(patsubst src/%.cpp,$(OBJ_DIR)/%.o,$(LIB_SRCS))
 MAIN_OBJ  := $(OBJ_DIR)/main.o
 
-TEST_NAMES := test_inference_ml test_memory_tools test_tts_tui test_app_e2e $(if $(wildcard tests/test_library04k.cpp),test_library04k)
+TEST_NAMES := test_inference_ml test_memory_tools test_tts_tui test_app_e2e \
+    $(if $(wildcard tests/test_library04k.cpp),test_library04k) \
+    $(if $(wildcard tests/test_compositional_compute.cpp),test_compositional_compute) \
+    $(if $(wildcard tests/test_visual_teaching.cpp),test_visual_teaching) \
+    $(if $(wildcard tests/test_eval_ablation.cpp),test_eval_ablation)
 
 .PHONY: all test install clean
 
@@ -81,6 +85,13 @@ bench: $(BUILD_DIR)/bench_runtime
 	$(BUILD_DIR)/bench_runtime "$(MODEL)"
 
 $(BUILD_DIR)/bench_runtime: tools/bench_runtime.cpp $(LIB_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+
+.PHONY: eval
+eval: $(BUILD_DIR)/eval_suite
+	$(BUILD_DIR)/eval_suite
+
+$(BUILD_DIR)/eval_suite: tools/eval_suite.cpp $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
 
 .PHONY: test-terminal

@@ -528,7 +528,9 @@ float KnowledgeRerankerMLP::score(const RerankFeatures& f,
         x[i] = clamp_finite(x[i], -10.0f, 10.0f, 0.0f);
     }
     if (evolved_scales) {
-        for (size_t i = 0; i < 8; ++i) {
+        // Scale only continuous matching features [0..3] (bm25, semantic, title, tag).
+        // One-hot source flags [4..7] stay binary so class-prior balance is not distorted.
+        for (size_t i = 0; i < 4; ++i) {
             x[i] *= clamp_finite((*evolved_scales)[i], 0.5f, 1.8f, 1.0f);
         }
     }
@@ -556,7 +558,10 @@ float KnowledgeRerankerMLP::score(const RerankFeatures& f,
     return fast_sigmoid(logit);
 }
 
-void KnowledgeRerankerMLP::update_feedback(const RerankFeatures& f, float target_reward, float lr) {
+void KnowledgeRerankerMLP::update_feedback(const RerankFeatures& f,
+                                           float target_reward,
+                                           float lr,
+                                           const std::array<float, 8>* evolved_scales) {
     if (!std::isfinite(target_reward) || !std::isfinite(lr) || lr <= 0.0f) return;
     const float target = std::clamp(target_reward, 0.0f, 1.0f);
     const float eff_lr = std::clamp(lr, 1e-5f, 0.25f);
@@ -565,6 +570,12 @@ void KnowledgeRerankerMLP::update_feedback(const RerankFeatures& f, float target
     std::array<float, kIn> x = f.to_array();
     for (size_t i = 0; i < kIn; ++i) {
         x[i] = clamp_finite(x[i], -10.0f, 10.0f, 0.0f);
+    }
+    // Apply the exact same continuous feature scaling used at serve time (eliminates train/serve skew).
+    if (evolved_scales) {
+        for (size_t i = 0; i < 4; ++i) {
+            x[i] *= clamp_finite((*evolved_scales)[i], 0.5f, 1.8f, 1.0f);
+        }
     }
 
     std::lock_guard<std::mutex> lk(mu_);

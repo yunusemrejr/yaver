@@ -51,9 +51,14 @@ struct DynamicMLInput {
     size_t hidden_size = 0;
     std::array<float, 16> features{};
     float token_entropy = 0.0f;
+    float token_varentropy = 0.0f;
+    float repetition_ratio = 0.0f;
     double now_unix_sec = 0.0;
     int top_k_recall = 4;
     std::array<float, 6> router_gates{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float top1_margin = 1.0f;
+    float loop_prob_hint = 0.0f;
+    float cpu_loop_cost = 0.20f;
 };
 
 struct DynamicMLOutput {
@@ -69,6 +74,7 @@ struct DynamicMLOutput {
     float chaos_score = 0.0f;
     float mahalanobis_dist = 0.0f;
     bool escalate_loop = false;
+    bool repetition_collapse = false;
 
     // 3: ActionRiskClassifier
     RiskLevel risk_level = RiskLevel::SAFE_READ;
@@ -88,6 +94,12 @@ struct DynamicMLOutput {
 
     std::array<bool, 6> plugin_ran{};
     std::array<double, 6> plugin_latency_us{};
+
+    float calibration_ece = 0.0f;
+    float calibration_brier = 0.0f;
+    float calibration_trust = 1.0f;
+    float evc_loop_score = 0.0f;
+    bool calibration_degraded = false;
 };
 
 struct PluginStatus {
@@ -148,18 +160,22 @@ public:
 
     // Online L2-regularized ridge update with verified intent label in [0, 5]
     void update(const DynamicMLInput& in, int target_class);
-    uint64_t update_count() const noexcept { return updates_; }
+    uint64_t update_count() const noexcept { return updates_.load(std::memory_order_relaxed); }
 
 private:
-    static std::array<float, FEAT_DIM> extract_features(const DynamicMLInput& in) noexcept;
+    static constexpr size_t EXT_DIM = FEAT_DIM + 1; // +1 intercept term at index FEAT_DIM
+    static constexpr double FORGETTING_FACTOR = 0.995;
+
+    static std::array<float, EXT_DIM> extract_features(const DynamicMLInput& in) noexcept;
     void solve_weights_locked();
 
     mutable std::mutex mu_;
     float lambda_ = 1.0f;
-    uint64_t updates_ = 0;
-    std::vector<double> xtx_; // FEAT_DIM x FEAT_DIM
-    std::vector<double> xty_; // FEAT_DIM x NUM_CLASSES
-    std::array<std::array<float, FEAT_DIM>, NUM_CLASSES> weights_{};
+    std::atomic<uint64_t> updates_{0};
+    std::vector<double> xtx_; // EXT_DIM x EXT_DIM (data Gram matrix without lambda*I)
+    std::vector<double> xty_; // EXT_DIM x NUM_CLASSES (data RHS without lambda*W_prior)
+    std::array<std::array<float, EXT_DIM>, NUM_CLASSES> w_prior_{};
+    std::array<std::array<float, EXT_DIM>, NUM_CLASSES> weights_{};
 };
 
 // Plugin 1: Hybrid BM25 + AVX2 cosine similarity + exponential recency decay ranker
@@ -214,14 +230,15 @@ public:
     void evaluate(const DynamicMLInput& in, DynamicMLOutput& out) override;
     void reset() override;
 
-    uint64_t observations() const noexcept { return count_; }
+    uint64_t observations() const noexcept { return count_.load(std::memory_order_relaxed); }
 
 private:
     mutable std::mutex mu_;
     float threshold_ = 0.72f;
-    uint64_t count_ = 0;
+    std::atomic<uint64_t> count_{0};
     std::array<double, DIM> mean_{};
     std::array<double, DIM> m2_{};
+    std::array<double, DIM> weight_sum_{};
 };
 
 // Plugin 3: Deterministic hard-block + weighted decision-tree action risk classifier
@@ -257,6 +274,12 @@ public:
 
     int select_arm(const std::array<float, CTX_DIM>& ctx, float* ucb_out = nullptr) const;
     void update(int arm, const std::array<float, CTX_DIM>& ctx, float reward);
+    void adjust_reward(int arm, const std::array<float, CTX_DIM>& ctx, float old_reward, float new_reward);
+
+    void set_forgetting_factor(float gamma) noexcept;
+    float forgetting_factor() const noexcept;
+    void set_thompson_sampling(bool enable, float v = 0.25f) noexcept;
+    bool thompson_sampling_enabled() const noexcept;
 
     std::string serialize_state() const;
     bool restore_state(const std::string& bytes);
@@ -272,18 +295,26 @@ public:
     }
 
 private:
+    static constexpr size_t EXT_DIM = CTX_DIM + 1; // +1 intercept term at index CTX_DIM
+    static constexpr double RIDGE_LAMBDA = 1.0;
+
     struct ArmState {
-        std::array<double, CTX_DIM * CTX_DIM> A{};
-        std::array<double, CTX_DIM> b{};
+        std::array<double, EXT_DIM * EXT_DIM> A_data{}; // unregularized data Gram matrix
+        std::array<double, EXT_DIM> b{};                // reward-weighted context sum
         uint64_t pulls = 0;
+        mutable std::array<double, EXT_DIM * EXT_DIM> L{}; // cached Cholesky factor of A_data + lambda*I
+        mutable std::array<double, EXT_DIM> theta{};       // cached ridge estimate
+        mutable bool dirty = true;
     };
 
-    static bool solve_linear_system(const std::array<double, CTX_DIM * CTX_DIM>& A,
-                                    const std::array<double, CTX_DIM>& b,
-                                    std::array<double, CTX_DIM>& x) noexcept;
+    static void refresh_arm_cache_locked(const ArmState& st) noexcept;
 
     mutable std::mutex mu_;
     float alpha_ = 0.35f;
+    std::atomic<float> gamma_{0.99f};
+    std::atomic<bool> thompson_enabled_{false};
+    std::atomic<float> thompson_v_{0.25f};
+    mutable uint64_t rng_state_ = 0x9E3779B97F4A7C15ULL;
     uint64_t total_updates_ = 0;
     std::array<ArmState, NUM_ARMS> arms_{};
 };
@@ -320,6 +351,53 @@ private:
     std::vector<float> basis_; // out_dim_ x in_dim_ (rows = principal directions)
 };
 
+// Online 10-bin ECE & exponentially-weighted Brier calibration monitor.
+class OnlineCalibrator {
+public:
+    static constexpr size_t NUM_BINS = 10;
+    static constexpr double GAMMA = 0.99;
+
+    void observe(float predicted_prob, float actual_outcome);
+    float ece() const noexcept;
+    float brier_score() const noexcept;
+    uint64_t count() const noexcept;
+    bool is_degraded() const noexcept;
+    float trust_scale() const noexcept;
+    void reset();
+
+private:
+    float ece_locked() const noexcept;
+    float brier_locked() const noexcept;
+
+    mutable std::mutex mu_;
+    std::array<double, NUM_BINS> bin_w_{};
+    std::array<double, NUM_BINS> bin_p_{};
+    std::array<double, NUM_BINS> bin_y_{};
+    double brier_num_ = 0.0;
+    double brier_den_ = 0.0;
+    uint64_t count_ = 0;
+};
+
+// Online Expected Value of Computation (EVC) estimator for L1 vs L2+ loop depth.
+class EvcLoopEstimator {
+public:
+    static constexpr double ALPHA = 0.12;
+
+    void observe_turn(int loop_depth, float reward);
+    float evaluate_evc(float loop_prob, float top1_margin, float chaos_score,
+                       float cpu_cost) const noexcept;
+    float l1_utility() const noexcept;
+    float l2_utility() const noexcept;
+    void reset();
+
+private:
+    mutable std::mutex mu_;
+    double ema_r1_ = 0.5;
+    double ema_r2_ = 0.5;
+    uint64_t n1_ = 0;
+    uint64_t n2_ = 0;
+};
+
 // Parallel orchestrator running all 6 swappable DynamicML plugins concurrently.
 class DynamicMLManager {
 public:
@@ -337,6 +415,8 @@ public:
     ActionRiskClassifier& risk() noexcept { return *risk_; }
     LinUCBControllerBandit& bandit() noexcept { return *bandit_; }
     EpisodicPCACompressor& pca() noexcept { return *pca_; }
+    OnlineCalibrator& calibrator() noexcept { return *calibrator_; }
+    EvcLoopEstimator& evc() noexcept { return *evc_; }
 
     const RidgeIntentCalibrator& ridge() const noexcept { return *ridge_; }
     const HybridSemanticRetriever& retriever() const noexcept { return *retriever_; }
@@ -344,6 +424,8 @@ public:
     const ActionRiskClassifier& risk() const noexcept { return *risk_; }
     const LinUCBControllerBandit& bandit() const noexcept { return *bandit_; }
     const EpisodicPCACompressor& pca() const noexcept { return *pca_; }
+    const OnlineCalibrator& calibrator() const noexcept { return *calibrator_; }
+    const EvcLoopEstimator& evc() const noexcept { return *evc_; }
 
     void reset_all();
 
@@ -354,6 +436,8 @@ private:
     std::unique_ptr<ActionRiskClassifier> risk_;
     std::unique_ptr<LinUCBControllerBandit> bandit_;
     std::unique_ptr<EpisodicPCACompressor> pca_;
+    std::unique_ptr<OnlineCalibrator> calibrator_;
+    std::unique_ptr<EvcLoopEstimator> evc_;
     std::array<IDynamicMLPlugin*, 6> plugins_{};
 };
 

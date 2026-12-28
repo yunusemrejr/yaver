@@ -20,6 +20,7 @@ namespace {
 
 constexpr int kWriteTimeoutMs = 5000;
 constexpr int kCloseFrameTimeoutMs = 200;
+constexpr size_t kMaxDrainBytesPerCall = 256u * 1024u;
 
 int64_t now_unix_seconds() noexcept {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -40,6 +41,14 @@ std::string dirname_of(std::string_view path) {
     if (slash == std::string_view::npos) return {};
     if (slash == 0) return "/";
     return std::string(path.substr(0, slash));
+}
+
+bool is_pid_alive_nonblocking(int pid) noexcept {
+    if (pid <= 0) return false;
+    int status = 0;
+    const pid_t r = ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    if (r == 0) return true;
+    return false;
 }
 
 // Per-thread SIGPIPE shield so writing to a closed popup pipe returns EPIPE
@@ -168,6 +177,14 @@ void reap_pid_escalating(pid_t pid) noexcept {
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
+void set_nonblocking(int fd) noexcept {
+    if (fd < 0) return;
+    const int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+}
+
 } // namespace
 
 PopupManager::PopupManager(std::string helper_path)
@@ -208,20 +225,278 @@ std::string PopupManager::discover_helper_path(std::string_view exe_dir) {
     return {};
 }
 
+std::string PopupManager::resolve_helper_locked() const {
+    if (!helper_path_.empty()) return helper_path_;
+    return discover_helper_path();
+}
+
+bool PopupManager::spawn_helper_process(const std::string& helper,
+                                        bool warm,
+                                        int& out_wfd,
+                                        int& out_rfd,
+                                        int& out_pid,
+                                        std::string* err) noexcept {
+    out_wfd = -1;
+    out_rfd = -1;
+    out_pid = -1;
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    if (::pipe2(in_pipe, O_CLOEXEC) != 0) {
+        if (err) *err = std::string("pipe2(in) failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (::pipe2(out_pipe, O_CLOEXEC) != 0) {
+        const int saved_errno = errno;
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        if (err) *err = std::string("pipe2(out) failed: ") + std::strerror(saved_errno);
+        return false;
+    }
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int saved_errno = errno;
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        if (err) *err = std::string("fork failed: ") + std::strerror(saved_errno);
+        return false;
+    }
+
+    if (pid == 0) {
+        int child_in = in_pipe[0];
+        int child_out = out_pipe[1];
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+
+        // Guard against rare fd aliasing when stdin/stdout were closed before spawn.
+        if (child_in == STDOUT_FILENO) {
+            const int moved = ::fcntl(child_in, F_DUPFD_CLOEXEC, 3);
+            if (moved < 0) _exit(127);
+            ::close(child_in);
+            child_in = moved;
+        }
+        if (child_out == STDIN_FILENO) {
+            const int moved = ::fcntl(child_out, F_DUPFD_CLOEXEC, 3);
+            if (moved < 0) _exit(127);
+            ::close(child_out);
+            child_out = moved;
+        }
+
+        if (child_in != STDIN_FILENO) {
+            if (::dup2(child_in, STDIN_FILENO) < 0) _exit(127);
+            ::close(child_in);
+        } else {
+            const int fd_flags = ::fcntl(STDIN_FILENO, F_GETFD, 0);
+            if (fd_flags >= 0) ::fcntl(STDIN_FILENO, F_SETFD, fd_flags & ~FD_CLOEXEC);
+        }
+
+        if (child_out != STDOUT_FILENO) {
+            if (::dup2(child_out, STDOUT_FILENO) < 0) _exit(127);
+            ::close(child_out);
+        } else {
+            const int fd_flags = ::fcntl(STDOUT_FILENO, F_GETFD, 0);
+            if (fd_flags >= 0) ::fcntl(STDOUT_FILENO, F_SETFD, fd_flags & ~FD_CLOEXEC);
+        }
+
+        const int devnull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDERR_FILENO);
+            if (devnull != STDERR_FILENO) ::close(devnull);
+        }
+
+        if (warm) {
+            char* const argv[] = {const_cast<char*>(helper.c_str()),
+                                  const_cast<char*>("--warm"),
+                                  nullptr};
+            ::execv(helper.c_str(), argv);
+        } else {
+            char* const argv[] = {const_cast<char*>(helper.c_str()), nullptr};
+            ::execv(helper.c_str(), argv);
+        }
+        _exit(127);
+    }
+
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    set_nonblocking(in_pipe[1]);
+    set_nonblocking(out_pipe[0]);
+
+    out_wfd = in_pipe[1];
+    out_rfd = out_pipe[0];
+    out_pid = static_cast<int>(pid);
+    return true;
+}
+
+void PopupManager::drain_entry_stdout_locked(Entry& entry) noexcept {
+    if (entry.read_fd < 0) return;
+
+    auto dispatch_response = [&entry]() noexcept {
+        switch (entry.current_type) {
+            case FrameType::ACK:
+                entry.feedback.acked = true;
+                break;
+            case FrameType::EVAL_RESULT:
+                entry.feedback.last_eval_result = std::move(entry.payload_buf);
+                entry.feedback.last_js_error.clear();
+                entry.payload_buf.clear();
+                break;
+            case FrameType::JS_ERROR:
+                entry.feedback.last_js_error = std::move(entry.payload_buf);
+                entry.payload_buf.clear();
+                break;
+            case FrameType::CLOSED:
+                entry.feedback.closed_by_peer = true;
+                break;
+            default:
+                break;
+        }
+    };
+
+    size_t total_read = 0;
+    while (total_read < kMaxDrainBytesPerCall) {
+        if (!entry.reading_payload) {
+            const size_t need = sizeof(FrameHeader) - entry.header_got;
+            const ssize_t n = ::read(entry.read_fd, entry.header_buf + entry.header_got, need);
+            if (n > 0) {
+                total_read += static_cast<size_t>(n);
+                entry.header_got += static_cast<size_t>(n);
+                if (entry.header_got == sizeof(FrameHeader)) {
+                    FrameType ft = FrameType::ACK;
+                    uint32_t plen = 0;
+                    if (!decode_header(entry.header_buf, sizeof(FrameHeader), ft, plen) ||
+                        !is_response_frame_type(ft)) {
+                        // Protocol desync on stdout: stop reading stdout without killing stdin.
+                        ::close(entry.read_fd);
+                        entry.read_fd = -1;
+                        return;
+                    }
+                    entry.header_got = 0;
+                    entry.current_type = ft;
+                    entry.payload_expected = plen;
+                    entry.payload_got = 0;
+                    entry.payload_buf.clear();
+                    entry.discard_payload = (plen > kMaxResponsePayloadBytes);
+                    if (plen == 0) {
+                        dispatch_response();
+                    } else {
+                        if (!entry.discard_payload) {
+                            entry.payload_buf.reserve(plen);
+                        }
+                        entry.reading_payload = true;
+                    }
+                }
+                continue;
+            }
+            if (n == 0) {
+                ::close(entry.read_fd);
+                entry.read_fd = -1;
+                return;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            ::close(entry.read_fd);
+            entry.read_fd = -1;
+            return;
+        }
+
+        const uint32_t rem = entry.payload_expected - entry.payload_got;
+        char chunk[4096];
+        const size_t want = std::min<size_t>(rem, sizeof(chunk));
+        const ssize_t n = ::read(entry.read_fd, chunk, want);
+        if (n > 0) {
+            total_read += static_cast<size_t>(n);
+            entry.payload_got += static_cast<uint32_t>(n);
+            if (!entry.discard_payload) {
+                entry.payload_buf.append(chunk, static_cast<size_t>(n));
+            }
+            if (entry.payload_got == entry.payload_expected) {
+                entry.reading_payload = false;
+                if (!entry.discard_payload) {
+                    dispatch_response();
+                }
+                entry.payload_buf.clear();
+                if (entry.payload_buf.capacity() > 8192u) {
+                    entry.payload_buf.shrink_to_fit();
+                }
+                entry.discard_payload = false;
+            }
+            continue;
+        }
+        if (n == 0) {
+            ::close(entry.read_fd);
+            entry.read_fd = -1;
+            return;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+        ::close(entry.read_fd);
+        entry.read_fd = -1;
+        return;
+    }
+}
+
+void PopupManager::close_standby_raw(Standby& sb) noexcept {
+    if (sb.write_fd >= 0) {
+        const std::string close_frame = encode_frame(FrameType::CLOSE, "");
+        if (!close_frame.empty()) {
+            write_frame_nonblocking(sb.write_fd, close_frame, kCloseFrameTimeoutMs, nullptr, nullptr);
+        }
+        ::close(sb.write_fd);
+        sb.write_fd = -1;
+    }
+    if (sb.read_fd >= 0) {
+        ::close(sb.read_fd);
+        sb.read_fd = -1;
+    }
+    if (sb.pid > 0) {
+        const int pid = sb.pid;
+        sb.pid = -1;
+        reap_pid_escalating(static_cast<pid_t>(pid));
+    }
+    sb.helper_path.clear();
+}
+
+void PopupManager::remember_feedback_locked(uint64_t id, const Feedback& fb) const {
+    if (id == 0 || (fb.last_eval_result.empty() && fb.last_js_error.empty())) return;
+    auto it = recent_feedback_.find(id);
+    if (it == recent_feedback_.end()) {
+        if (recent_feedback_order_.size() >= kMaxRecentFeedback) {
+            const uint64_t oldest = recent_feedback_order_.front();
+            recent_feedback_order_.erase(recent_feedback_order_.begin());
+            recent_feedback_.erase(oldest);
+        }
+        recent_feedback_order_.push_back(id);
+    }
+    recent_feedback_[id] = fb;
+}
+
 void PopupManager::reap_closed_locked(size_t* out_reaped) const {
     size_t reaped = 0;
     auto it = entries_.begin();
     while (it != entries_.end()) {
         const auto& e = *it;
         if (!e->is_mock && e->info.pid > 0) {
+            {
+                std::lock_guard<std::mutex> io_lock(e->io_mutex);
+                drain_entry_stdout_locked(*e);
+            }
             int status = 0;
             const pid_t r = ::waitpid(static_cast<pid_t>(e->info.pid), &status, WNOHANG);
             if (r == static_cast<pid_t>(e->info.pid) || (r < 0 && errno == ECHILD)) {
                 e->closing.store(true, std::memory_order_release);
                 std::lock_guard<std::mutex> io_lock(e->io_mutex);
+                drain_entry_stdout_locked(*e);
+                remember_feedback_locked(e->info.id, e->feedback);
                 if (e->write_fd >= 0) {
                     ::close(e->write_fd);
                     e->write_fd = -1;
+                }
+                if (e->read_fd >= 0) {
+                    ::close(e->read_fd);
+                    e->read_fd = -1;
                 }
                 e->info.alive = false;
                 e->info.pid = -1;
@@ -255,6 +530,7 @@ void PopupManager::close_and_reap_entry(const std::shared_ptr<Entry>& entry, boo
     int pid = -1;
     {
         std::lock_guard<std::mutex> io_lock(entry->io_mutex);
+        drain_entry_stdout_locked(*entry);
         if (send_close_frame && entry->write_fd >= 0) {
             const std::string close_frame = encode_frame(FrameType::CLOSE, "");
             if (!close_frame.empty()) {
@@ -265,12 +541,63 @@ void PopupManager::close_and_reap_entry(const std::shared_ptr<Entry>& entry, boo
             ::close(entry->write_fd);
             entry->write_fd = -1;
         }
+        if (entry->read_fd >= 0) {
+            drain_entry_stdout_locked(*entry);
+            if (entry->read_fd >= 0) {
+                ::close(entry->read_fd);
+                entry->read_fd = -1;
+            }
+        }
         pid = entry->info.pid;
         entry->info.pid = -1;
         entry->info.alive = false;
     }
     if (pid > 0) {
         reap_pid_escalating(static_cast<pid_t>(pid));
+    }
+}
+
+void PopupManager::warm_standby() {
+    if (!has_display()) return;
+
+    std::string helper;
+    Standby stale;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (test_sink_) return;
+        if (entries_.size() >= kMaxOpenPopups) return;
+        helper = resolve_helper_locked();
+        if (!is_executable_file(helper)) return;
+
+        if (standby_.pid > 0) {
+            if (standby_.helper_path == helper && is_pid_alive_nonblocking(standby_.pid)) {
+                return;
+            }
+            // Dead or stale standby: move out and clean up outside mutex_.
+            stale = std::move(standby_);
+            standby_ = Standby{};
+        }
+    }
+    close_standby_raw(stale);
+
+    int wfd = -1;
+    int rfd = -1;
+    int pid = -1;
+    if (!spawn_helper_process(helper, /*warm=*/true, wfd, rfd, pid, nullptr)) {
+        return;
+    }
+
+    Standby fresh{pid, wfd, rfd, helper};
+    bool keep = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!test_sink_ && standby_.pid <= 0 && entries_.size() < kMaxOpenPopups) {
+            standby_ = std::move(fresh);
+            keep = true;
+        }
+    }
+    if (!keep) {
+        close_standby_raw(fresh);
     }
 }
 
@@ -297,6 +624,7 @@ uint64_t PopupManager::open_popup(std::string_view title,
     std::function<void(const PopupEvent&)> sink_copy;
     uint64_t mock_id = 0;
     std::string helper;
+    Standby claimed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         reap_closed_locked();
@@ -319,7 +647,11 @@ uint64_t PopupManager::open_popup(std::string_view title,
             mock_id = entry->info.id;
             entries_.push_back(std::move(entry));
         } else {
-            helper = helper_path_;
+            helper = resolve_helper_locked();
+            if (standby_.pid > 0) {
+                claimed = std::move(standby_);
+                standby_ = Standby{};
+            }
         }
     }
 
@@ -336,97 +668,86 @@ uint64_t PopupManager::open_popup(std::string_view title,
     }
 
     if (!has_display()) {
+        close_standby_raw(claimed);
         if (err) *err = "no graphical display available (DISPLAY/WAYLAND_DISPLAY unset)";
         return 0;
     }
-    if (helper.empty()) {
-        helper = discover_helper_path();
-    }
     if (!is_executable_file(helper)) {
+        close_standby_raw(claimed);
         if (err) *err = "popup helper executable not found or not executable";
         return 0;
     }
 
-    int pipefd[2] = {-1, -1};
-    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
-        if (err) *err = std::string("pipe2 failed: ") + std::strerror(errno);
-        return 0;
-    }
+    int wfd = -1;
+    int rfd = -1;
+    int pid = -1;
+    bool loaded_via_warm = false;
 
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        const int saved_errno = errno;
-        ::close(pipefd[0]);
-        ::close(pipefd[1]);
-        if (err) *err = std::string("fork failed: ") + std::strerror(saved_errno);
-        return 0;
-    }
-
-    if (pid == 0) {
-        if (pipefd[0] != STDIN_FILENO) {
-            if (::dup2(pipefd[0], STDIN_FILENO) < 0) _exit(127);
-            ::close(pipefd[0]);
+    if (claimed.pid > 0) {
+        if (claimed.helper_path == helper && is_pid_alive_nonblocking(claimed.pid) &&
+            write_frame_nonblocking(claimed.write_fd, frame, kWriteTimeoutMs, nullptr, nullptr)) {
+            wfd = claimed.write_fd;
+            rfd = claimed.read_fd;
+            pid = claimed.pid;
+            claimed.write_fd = -1;
+            claimed.read_fd = -1;
+            claimed.pid = -1;
+            loaded_via_warm = true;
         } else {
-            const int fd_flags = ::fcntl(STDIN_FILENO, F_GETFD, 0);
-            if (fd_flags >= 0) {
-                ::fcntl(STDIN_FILENO, F_SETFD, fd_flags & ~FD_CLOEXEC);
-            }
+            // Warm standby died or mismatched helper path; clean up and fall back to cold spawn.
+            close_standby_raw(claimed);
         }
-        if (pipefd[1] != STDIN_FILENO) ::close(pipefd[1]);
-
-        const int devnull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
-        if (devnull >= 0) {
-            ::dup2(devnull, STDOUT_FILENO);
-            ::dup2(devnull, STDERR_FILENO);
-            if (devnull != STDOUT_FILENO && devnull != STDERR_FILENO) ::close(devnull);
-        }
-
-        char* const argv[] = {const_cast<char*>(helper.c_str()), nullptr};
-        ::execv(helper.c_str(), argv);
-        _exit(127);
     }
 
-    ::close(pipefd[0]);
-    const int wfd = pipefd[1];
-    const int fl = ::fcntl(wfd, F_GETFL, 0);
-    if (fl >= 0) {
-        ::fcntl(wfd, F_SETFL, fl | O_NONBLOCK);
-    }
-
-    if (!write_frame_nonblocking(wfd, frame, kWriteTimeoutMs, nullptr, err)) {
-        ::close(wfd);
-        reap_pid_escalating(pid);
-        return 0;
+    if (!loaded_via_warm) {
+        if (!spawn_helper_process(helper, /*warm=*/false, wfd, rfd, pid, err)) {
+            return 0;
+        }
+        if (!write_frame_nonblocking(wfd, frame, kWriteTimeoutMs, nullptr, err)) {
+            ::close(wfd);
+            ::close(rfd);
+            reap_pid_escalating(static_cast<pid_t>(pid));
+            return 0;
+        }
     }
 
     auto entry = std::make_shared<Entry>();
     entry->write_fd = wfd;
+    entry->read_fd = rfd;
     entry->is_mock = false;
     entry->info.title = clean_title;
     entry->info.template_id = std::string(template_id);
     entry->info.width = clamped_w;
     entry->info.height = clamped_h;
-    entry->info.pid = static_cast<int>(pid);
+    entry->info.pid = pid;
     entry->info.alive = true;
     entry->info.opened_ts = now_unix_seconds();
 
+    uint64_t opened_id = 0;
+    bool need_replenish = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         reap_closed_locked();
         if (entries_.size() >= kMaxOpenPopups) {
             if (err) *err = "maximum open popups (6) reached";
-            // Close outside lock to avoid holding mutex_ during waitpid.
             entry->closing.store(true, std::memory_order_release);
         } else {
             entry->info.id = next_id_++;
-            const uint64_t id = entry->info.id;
-            entries_.push_back(std::move(entry));
-            return id;
+            opened_id = entry->info.id;
+            entries_.push_back(entry);
+            need_replenish = (!test_sink_ && standby_.pid <= 0 && entries_.size() < kMaxOpenPopups);
         }
     }
 
-    close_and_reap_entry(entry, true);
-    return 0;
+    if (opened_id == 0) {
+        close_and_reap_entry(entry, true);
+        return 0;
+    }
+
+    if (need_replenish) {
+        warm_standby();
+    }
+    return opened_id;
 }
 
 bool PopupManager::update_popup_html(uint64_t id,
@@ -494,6 +815,7 @@ bool PopupManager::update_popup_html(uint64_t id,
     bool ok = false;
     {
         std::lock_guard<std::mutex> io_lock(entry->io_mutex);
+        drain_entry_stdout_locked(*entry);
         if (entry->closing.load(std::memory_order_acquire) || entry->write_fd < 0) {
             if (err) *err = "popup is closing";
             return false;
@@ -504,6 +826,7 @@ bool PopupManager::update_popup_html(uint64_t id,
     if (!ok) {
         close_and_reap_entry(entry, false);
         std::lock_guard<std::mutex> lock(mutex_);
+        remember_feedback_locked(id, entry->feedback);
         remove_entry_locked(id);
         return false;
     }
@@ -562,6 +885,7 @@ bool PopupManager::patch_popup_js(uint64_t id,
     bool ok = false;
     {
         std::lock_guard<std::mutex> io_lock(entry->io_mutex);
+        drain_entry_stdout_locked(*entry);
         if (entry->closing.load(std::memory_order_acquire) || entry->write_fd < 0) {
             if (err) *err = "popup is closing";
             return false;
@@ -572,6 +896,7 @@ bool PopupManager::patch_popup_js(uint64_t id,
     if (!ok) {
         close_and_reap_entry(entry, false);
         std::lock_guard<std::mutex> lock(mutex_);
+        remember_feedback_locked(id, entry->feedback);
         remove_entry_locked(id);
         return false;
     }
@@ -608,17 +933,31 @@ bool PopupManager::close_popup(uint64_t id) {
     }
 
     close_and_reap_entry(entry, true);
+    Feedback fb;
+    {
+        std::lock_guard<std::mutex> io_lock(entry->io_mutex);
+        fb = entry->feedback;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    remember_feedback_locked(entry->info.id, fb);
     return true;
 }
 
 void PopupManager::close_all() {
     std::vector<std::shared_ptr<Entry>> to_close;
+    Standby sb;
     std::function<void(const PopupEvent&)> sink_copy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         to_close.swap(entries_);
+        sb = std::move(standby_);
+        standby_ = Standby{};
         sink_copy = test_sink_;
+        recent_feedback_.clear();
+        recent_feedback_order_.clear();
     }
+
+    close_standby_raw(sb);
 
     for (const auto& entry : to_close) {
         if (entry->is_mock) {
@@ -674,9 +1013,49 @@ size_t PopupManager::open_count() const {
     return entries_.size();
 }
 
+std::string PopupManager::last_js_error(uint64_t id) const {
+    std::shared_ptr<Entry> entry;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reap_closed_locked();
+        entry = find_entry_locked(id);
+        if (!entry) {
+            auto it = recent_feedback_.find(id);
+            return (it != recent_feedback_.end()) ? it->second.last_js_error : std::string{};
+        }
+    }
+    std::lock_guard<std::mutex> io_lock(entry->io_mutex);
+    drain_entry_stdout_locked(*entry);
+    return entry->feedback.last_js_error;
+}
+
+std::string PopupManager::last_eval_result(uint64_t id) const {
+    std::shared_ptr<Entry> entry;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reap_closed_locked();
+        entry = find_entry_locked(id);
+        if (!entry) {
+            auto it = recent_feedback_.find(id);
+            return (it != recent_feedback_.end()) ? it->second.last_eval_result : std::string{};
+        }
+    }
+    std::lock_guard<std::mutex> io_lock(entry->io_mutex);
+    drain_entry_stdout_locked(*entry);
+    return entry->feedback.last_eval_result;
+}
+
 void PopupManager::set_test_sink(std::function<void(const PopupEvent&)> sink) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    test_sink_ = std::move(sink);
+    Standby sb;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        test_sink_ = std::move(sink);
+        if (test_sink_ && standby_.pid > 0) {
+            sb = std::move(standby_);
+            standby_ = Standby{};
+        }
+    }
+    close_standby_raw(sb);
 }
 
 } // namespace yaver::popup

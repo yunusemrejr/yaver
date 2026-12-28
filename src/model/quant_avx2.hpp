@@ -32,6 +32,7 @@ float vec_dot_q8_0_q8_0_scalar(const BlockQ8_0* w, const BlockQ8_0* x, int n);
 // AVX2+FMA+F16C dot products (automatically fall back to scalar when __AVX2__ is not defined)
 float vec_dot_q4_0_q8_0(const BlockQ4_0* w, const BlockQ8_0* x, int n);
 float vec_dot_q8_0_q8_0(const BlockQ8_0* w, const BlockQ8_0* x, int n);
+float vec_dot_q8_0_f32_prefix(const BlockQ8_0* b_blocks, const float* x_f32, int active_cols) noexcept;
 
 // Dense F32 & INT8 SIMD helpers
 float vec_dot_f32_avx2(const float* a, const float* b, int n);
@@ -57,6 +58,9 @@ void matvec_q4_0_batch(const BlockQ4_0* w, const BlockQ8_0* x_batch, float* y_ba
                        int num_threads = DEFAULT_MAX_THREADS);
 void matvec_q8_0(const BlockQ8_0* w, const BlockQ8_0* x, float* y, int out_dim, int in_dim,
                  int num_threads = DEFAULT_MAX_THREADS);
+void matvec_q8_0_batch(const BlockQ8_0* w, const BlockQ8_0* x_batch, float* y_batch,
+                       int batch_size, int out_dim, int in_dim,
+                       int num_threads = DEFAULT_MAX_THREADS);
 void matvec_f32(const float* w, const float* x, float* y, int out_dim, int in_dim,
                 int num_threads = DEFAULT_MAX_THREADS);
 
@@ -80,6 +84,7 @@ void rmsnorm_avx2(const float* x, const float* weight, float* out, int n, float 
 void silu_mul_avx2(const float* gate, const float* up, float* out, int n);
 void rope_apply_inplace(float* vec, int num_heads, int head_dim, int pos, float rope_theta);
 void rope_apply_cached(float* vec, int num_heads, int head_dim, int pos, const RopeTable& table);
+void rope_apply_cached_pos(float* vec, int num_heads, int head_dim, int64_t pos, const RopeTable& table);
 void softmax_inplace(float* x, int n);
 
 } // namespace yaver::quant

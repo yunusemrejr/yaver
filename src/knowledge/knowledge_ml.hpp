@@ -109,7 +109,10 @@ public:
 
     void reset_to_priors();
     float score(const RerankFeatures& f, const std::array<float, 8>* evolved_scales = nullptr) const noexcept;
-    void update_feedback(const RerankFeatures& f, float target_reward, float lr = 0.025f);
+    void update_feedback(const RerankFeatures& f,
+                         float target_reward,
+                         float lr = 0.025f,
+                         const std::array<float, 8>* evolved_scales = nullptr);
 
     // Self-healing: checks all weights for NaN/Inf/explosion, rolls back to last healthy snapshot if needed.
     bool health_check_and_heal() noexcept;

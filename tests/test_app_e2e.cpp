@@ -761,6 +761,37 @@ void test_live_followup_kb_popup_and_cpu_modes(const std::string& tmp_root) {
     CHECK(app.tts().stats().clauses_synthesized >= 1,
           "RoboticTTS::reset_parser_state must recover from mid-<think> abort");
 
+    // Test /loop 3 & 4 persistence, /yun read-only offline command, deterministic math fast-path,
+    // and normal follow-up live popup patching!
+    CHECK(app.process_input("/loop 3").find("3") != std::string::npos && app.force_loop_depth() == 3,
+          "/loop 3 sets depth to 3");
+    CHECK(app.process_input("/loop 4").find("4") != std::string::npos && app.force_loop_depth() == 4,
+          "/loop 4 sets depth to 4");
+    CHECK(app.process_input("/loop auto").find("auto") != std::string::npos && app.force_loop_depth() == 0,
+          "/loop auto restores adaptive loop depth");
+
+    const std::string yun_st = app.process_input("/yun status");
+    CHECK(yun_st.find("read-only") != std::string::npos || yun_st.find("READ-ONLY") != std::string::npos,
+          "/yun status reports read-only mode");
+
+    const std::string math_out = app.process_input("what is 15% of 240?");
+    CHECK(math_out.find("36") != std::string::npos,
+          "Deterministic math fast-path solves 15% of 240 = 36 accurately");
+
+    // Open a popup in test_sink mode, then send a normal follow-up tweak turn to verify live patching
+    std::vector<popup::PopupEvent> pop_evts;
+    app.popups().set_test_sink([&](const popup::PopupEvent& ev) { pop_evts.push_back(ev); });
+    const std::string pop_open = app.process_input("/popup open data-chart-studio");
+    CHECK(pop_open.find("Opened") != std::string::npos && app.popups().open_count() >= 1,
+          "/popup open data-chart-studio opens upgraded chart studio");
+    const size_t before_patch_evts = pop_evts.size();
+    const std::string patch_reply = app.process_input("switch to dark mode");
+    CHECK(pop_evts.size() > before_patch_evts && pop_evts.back().type == popup::FrameType::EVAL_JS &&
+          (patch_reply.find("Patched") != std::string::npos || patch_reply.find("patched") != std::string::npos ||
+           patch_reply.find("Updated") != std::string::npos),
+          "Normal follow-up turn live-patches active popup via EVAL_JS");
+    app.popups().close_all();
+
     app.shutdown();
 }
 

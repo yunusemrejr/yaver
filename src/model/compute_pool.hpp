@@ -13,7 +13,7 @@ namespace yaver {
 
 enum class CpuMode : uint8_t {
     ECO = 0,       // Whisper-quiet laptop mode: 3 prefill / 2 decode threads
-    BALANCED = 1,  // Default: 4 prefill / 3 decode threads (low CPU + strong tok/s)
+    BALANCED = 1,  // Default: 4 prefill / 4 decode threads (low CPU + strong tok/s)
     TURBO = 2,     // Max speed: up to configured num_threads (max 6)
 };
 
@@ -40,10 +40,10 @@ inline int effective_decode_threads(int max_threads, CpuMode mode) noexcept {
     const int cap = (max_threads < 1) ? 1 : (max_threads > 6 ? 6 : max_threads);
     switch (mode) {
         case CpuMode::ECO:      return (cap < 2) ? cap : 2;
-        case CpuMode::BALANCED: return (cap < 3) ? cap : 3;
+        case CpuMode::BALANCED: return (cap < 4) ? cap : 4;
         case CpuMode::TURBO:    return cap;
     }
-    return (cap < 3) ? cap : 3;
+    return (cap < 4) ? cap : 4;
 }
 
 // Ultra-lean C++20 hybrid short-spin-then-futex thread pool.
