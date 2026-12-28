@@ -86,7 +86,9 @@ void ComputePool::worker_main(int worker_idx) {
         if (fn && b < e) {
             fn(ctx, b, e);
         }
-        slot.done.store(true, std::memory_order_release);
+        if (slot.completion.exchange(Done, std::memory_order_release) == Waiting) {
+            slot.completion.notify_one();
+        }
     }
 }
 
@@ -126,7 +128,7 @@ void ComputePool::parallel_for_raw(int total_items, int num_threads, RangeFn fn,
         slot.begin = cursor;
         slot.end = cursor + sz;
         cursor += sz;
-        slot.done.store(false, std::memory_order_relaxed);
+        slot.completion.store(Running, std::memory_order_relaxed);
         slot.epoch.fetch_add(1, std::memory_order_release);
         slot.epoch.notify_one();
     }
@@ -136,16 +138,18 @@ void ComputePool::parallel_for_raw(int total_items, int num_threads, RangeFn fn,
         fn(ctx, 0, main_end);
     }
 
-    // Wait for workers to finish (brief pause spin then yield to avoid burning CPU on preemption)
+    // A short imbalance is common. If a worker is preempted, park the
+    // caller instead of consuming a CPU for the rest of its time slice.
     for (int w = 0; w < num_workers; ++w) {
-        int spin = 0;
-        while (!slots_[w].done.load(std::memory_order_acquire)) {
-            if (++spin < 1024) {
-                cpu_relax();
-            } else {
-                std::this_thread::yield();
-                spin = 0;
-            }
+        auto& completion = slots_[w].completion;
+        for (int spin = 0; spin < 1024; ++spin) {
+            if (completion.load(std::memory_order_acquire) == Done) break;
+            cpu_relax();
+        }
+        if (completion.load(std::memory_order_acquire) == Done) continue;
+        unsigned running = Running;
+        if (completion.compare_exchange_strong(running, Waiting, std::memory_order_acq_rel)) {
+            completion.wait(Waiting, std::memory_order_acquire);
         }
     }
 

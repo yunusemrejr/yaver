@@ -255,7 +255,10 @@ Requires `g++` with C++20 support, `libsqlite3-dev`, `liblzma-dev`, and `pthread
 ./run.sh                 # Builds build/yaver + build/yaver-popup with make -j4 if missing or stale, then runs TUI
 ./install_launcher.sh    # Installs ~/.local/share/applications/yaver.desktop, SVG icon, yaver, yaver-popup & library04Kn0wledge.ykb
 make test                # Builds & runs all 5 unit/e2e test suites
+make bench               # Three short CPU trials with the local .yvr (or set MODEL=...)
 ```
+
+`make bench` uses a fixed 32-token prefix and five greedy forward passes at depth 1. It reports prompt and decode tokens per second, process CPU seconds, peak RSS in KiB, token IDs and the sum of the final logits. Compare the same weights, build flags and laptop power mode. The benchmark loads adapters but leaves their weights at zero to isolate the kernels. It never opens conversation memory.
 
 Test suites compiled by `make test`: `test_inference_ml`, `test_memory_tools`, `test_tts_tui`, `test_app_e2e`, and `test_library04k`.
 

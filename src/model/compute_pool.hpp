@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace yaver {
@@ -104,14 +106,37 @@ public:
         parallel_for_raw(total_items, num_threads, &Wrapper::invoke, &w);
     }
 
+    // Dense projections have many independent rows. A worker that finishes
+    // early can claim another stripe while a slower core catches up.
+    template <typename Fn>
+    void parallel_rows(int rows, int threads, Fn&& fn) noexcept {
+        if (rows < 256 || threads <= 1) {
+            parallel_for(rows, threads, std::forward<Fn>(fn));
+            return;
+        }
+        threads = std::min(threads, kMaxThreads);
+        const unsigned stripe = std::max(16u, (static_cast<unsigned>(rows) /
+                                                (8u * threads) + 15u) & ~15u);
+        alignas(64) std::atomic<unsigned> next{0};
+        parallel_for(threads, threads, [&](int, int) noexcept {
+            for (;;) {
+                const unsigned first = next.fetch_add(stripe, std::memory_order_relaxed);
+                if (first >= static_cast<unsigned>(rows)) return;
+                fn(static_cast<int>(first), static_cast<int>(std::min(first + stripe,
+                                                                    static_cast<unsigned>(rows))));
+            }
+        });
+    }
+
     uint64_t dispatch_count() const noexcept {
         return dispatches_.load(std::memory_order_relaxed);
     }
 
 private:
+    enum Completion : unsigned { Running, Waiting, Done };
     struct alignas(64) WorkerSlot {
         std::atomic<uint64_t> epoch{0};
-        std::atomic<bool> done{true};
+        std::atomic<unsigned> completion{Done};
         int begin = 0;
         int end = 0;
     };

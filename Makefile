@@ -74,3 +74,11 @@ install: $(BIN) $(if $(HAS_WEBKIT),$(POPUP_BIN))
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+.PHONY: bench
+MODEL ?= $(firstword $(wildcard models/*.yvr))
+bench: $(BUILD_DIR)/bench_runtime
+	$(BUILD_DIR)/bench_runtime "$(MODEL)"
+
+$(BUILD_DIR)/bench_runtime: tools/bench_runtime.cpp $(LIB_OBJS)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)

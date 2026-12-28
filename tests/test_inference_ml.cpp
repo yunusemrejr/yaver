@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -379,6 +381,31 @@ bool write_synthetic_ylora(const std::string& path, const std::string& name, uin
     return static_cast<bool>(out);
 }
 
+void test_pool_completion() {
+    auto& pool = ComputePool::global();
+    ComputePool::BurstGuard burst(pool);
+    for (int n : {1, 255, 256, 257, 2048, 11009}) {
+        std::vector<std::atomic<int>> counts(n);
+        pool.parallel_rows(n, 4, [&](int start, int end) {
+            for (int j = start; j < end; ++j) ++counts.at(j);
+        });
+        CHECK(std::all_of(counts.begin(), counts.end(), [](const auto& c) { return c == 1; }),
+              "Dynamic projection lost or repeated rows");
+    }
+    std::array<int, 37> rows{};
+    // Switch slice counts, including parked workers and nested inline dispatch.
+    for (int trial = 1; trial <= 48; ++trial) {
+        pool.parallel_for(static_cast<int>(rows.size()), 1 + trial % 4, [&](int begin, int end) {
+            if (begin && trial % 7 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            pool.parallel_for(end - begin, 2, [&](int lo, int hi) {
+                for (int i = lo; i < hi; ++i) ++rows[begin + i];
+            });
+        });
+        CHECK(std::all_of(rows.begin(), rows.end(), [trial](int n) { return n == trial; }),
+              "Worker completion returned with missing or duplicated rows");
+    }
+}
+
 void test_quant_kernels() {
     std::mt19937 rng(123);
     constexpr int N = 2048;
@@ -410,6 +437,41 @@ void test_quant_kernels() {
     const float q8_sca = quant::vec_dot_q8_0_q8_0_scalar(a_q8.data(), b_q8.data(), N);
     const float q8_rel = std::fabs(q8_avx - q8_sca) / std::max(1.0f, std::fabs(q8_sca));
     CHECK(q8_rel < 1e-4f, "Q8_0xQ8_0 AVX2 vs scalar mismatch: " + std::to_string(q8_rel));
+
+    // Unaligned output count, signed extrema, multiple full tiles and all tails.
+    for (int batch : {1, 2, 3, 4, 7, 16, 19, 32}) {
+        constexpr int rows = 257, blocks = 5;
+        std::vector<BlockQ4_0> w(rows * blocks);
+        std::vector<BlockQ8_0> x(batch * blocks);
+        for (auto& block : w) {
+            block.d = yvr_f32_to_f16(std::ldexp(rng() % 2 ? -1.0f : 1.0f, -3 - int(rng() % 3)));
+            for (auto& q : block.qs) q = static_cast<uint8_t>(rng());
+        }
+        for (auto& block : x) {
+            block.d = yvr_f32_to_f16(std::ldexp(1.0f, -4 - int(rng() % 3)));
+            for (auto& q : block.qs) q = static_cast<int8_t>(rng());
+            block.qs[0] = -128;
+            block.qs[31] = 127;
+        }
+        std::vector<float> output(batch * rows);
+        quant::matvec_q4_0_batch(w.data(), x.data(), output.data(), batch, rows, blocks * 32, 3);
+        if (batch == 19) {
+            std::vector<float> nested(batch * rows);
+            ComputePool::global().parallel_for(2, 2, [&](int begin, int) {
+                if (begin == 1) {
+                    quant::matvec_q4_0_batch(w.data(), x.data(), nested.data(), batch, rows, blocks * 32, 3);
+                }
+            });
+            CHECK(nested == output, "A nested row dispatch must finish inline with identical output");
+        }
+        for (int t = 0; t < batch; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                const float ref = quant::vec_dot_q4_0_q8_0_scalar(w.data() + r * blocks,
+                                                                  x.data() + t * blocks, blocks * 32);
+                CHECK(output[t * rows + r] == ref, "Q4 batch mismatch against scalar signed dot");
+            }
+        }
+    }
 
     // Check quantized dot vs float dot (<1e-2 relative error for Q8_0xQ8_0)
     const float f32_dot = quant::vec_dot_f32_avx2(a.data(), b.data(), N);
@@ -937,6 +999,7 @@ void test_engine_kv_lora_ml() {
 } // namespace
 
 int main() {
+    test_pool_completion();
     test_quant_kernels();
     test_tokenizer();
     test_engine_kv_lora_ml();
