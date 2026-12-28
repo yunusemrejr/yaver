@@ -9,6 +9,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <thread>
+#include <unistd.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -242,6 +247,126 @@ void test_mascot_renderer() {
     }
 }
 
+void test_incremental_chat() {
+    YaverTui streamed;
+    streamed.render_lines(120, 36);
+    std::vector<ChatMessage> cards{
+        {MessageRole::USER, "YOU", "Explain the example", {}, false, {}},
+        {MessageRole::THINK, "", "inspect", {}, true, {}},
+        {MessageRole::ASSISTANT, "YAVER", "", {}, false, {}}
+    };
+    for (const auto& card : cards) streamed.add_message(card);
+    streamed.append_to_last_assistant(std::string(260, 'a'));
+    cards.back().content = std::string(260, 'a');
+    int width = 120;
+    for (const std::string delta : {"Türkçe ", "example\n", "```cpp\n", "int a = 4;", "\n```\n", "+yes\n-no"}) {
+        streamed.append_to_last_assistant(delta);
+        cards.back().content += delta;
+        YaverTui fresh;
+        for (const auto& card : cards) fresh.add_message(card);
+        CHECK(streamed.render_lines(width, 36) == fresh.render_lines(width, 36),
+              "Cached streamed response differs from a clean render");
+        if (delta == "int a = 4;") {
+            width = 76;
+            CHECK(streamed.render_lines(width, 36) == fresh.render_lines(width, 36),
+                  "A narrower terminal must rewrap the entire prefix");
+            streamed.toggle_think_blocks();
+            cards[1].collapsed = false;
+            fresh.toggle_think_blocks();
+            CHECK(streamed.render_lines(width, 36) == fresh.render_lines(width, 36),
+                  "Expanding an earlier thought must invalidate its cached rows");
+        }
+    }
+    streamed.clear_messages();
+    CHECK(streamed.render_lines(76, 36) == YaverTui{}.render_lines(76, 36),
+          "Clearing a streamed chat must restore the welcome screen");
+}
+
+void test_pty_composer_and_restore() {
+    const int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (master < 0 || grantpt(master) || unlockpt(master)) {
+        CHECK(false, "Cannot create test terminal");
+        if (master >= 0) close(master);
+        return;
+    }
+    const int slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+    CHECK(slave >= 0, "Open terminal slave");
+    if (slave < 0) { close(master); return; }
+    winsize ws{10, 50, 0, 0};
+    ioctl(slave, TIOCSWINSZ, &ws);
+    const int in = dup(STDIN_FILENO), out = dup(STDOUT_FILENO);
+    std::cout.flush();
+    dup2(slave, STDIN_FILENO);
+    dup2(slave, STDOUT_FILENO);
+    termios before{}, after{};
+    CHECK(tcgetattr(slave, &before) == 0, "Read initial terminal settings");
+    YaverTui tui;
+    std::vector<std::string> drafts;
+    TuiCallbacks cb;
+    int decisions = 0;
+    cb.on_permission_decision = [&](bool allow) { decisions += allow ? 100 : 1; };
+    cb.on_input_change = [&](const std::string& text) { drafts.push_back(text); };
+    tui.set_callbacks(std::move(cb));
+    CHECK(tui.start(), "Enter raw mode");
+    auto send = [&](std::string_view text) {
+        CHECK(write(master, text.data(), text.size()) == ssize_t(text.size()), "Write to terminal");
+        tui.poll_once(100);
+        std::string result;
+        char buf[4096];
+        for (ssize_t n; (n = read(master, buf, sizeof(buf))) > 0;) result.append(buf, n);
+        return result;
+    };
+    send("test\xc4");
+    send("\x9f!");
+    CHECK(tui.input_text() == "testğ!", "Split UTF-8 character survives adjacent terminal reads");
+    CHECK(send("\x1b[D").find("\x1b[9;9H\x1b[?25h") != std::string::npos, "Cursor-only move reaches terminal");
+    send("\x7f");
+    CHECK(tui.input_text() == "test!", "Backspace removes one complete code point");
+    send("\r");
+    CHECK(drafts == std::vector<std::string>({"test", "testğ!", "test!", ""}),
+          "Publish one draft per changed input chunk, including backspace and submit");
+    send(std::string(85, 'a'));
+    CHECK(send("\x01").find("\x1b[9;4H") != std::string::npos, "Home moves to the prompt");
+    CHECK(send("\x05").find("\x1b[9;47H") != std::string::npos, "Scrolled cursor follows visible tail");
+    PermissionRequest modal;
+    modal.active = true;
+    tui.set_permission_request(modal);
+    tui.poll_once(0);
+    send("\x1b");
+    send("[A");
+    CHECK(decisions == 0 && tui.permission_request().active, "Fragmented Up must leave modal pending");
+    send("\x1b");
+    tui.set_permission_request(modal);
+    std::this_thread::sleep_for(std::chrono::milliseconds(65));
+    tui.poll_once(0);
+    CHECK(decisions == 0 && tui.permission_request().active, "Escape cannot deny a later request");
+    for (const auto prefix : {"\x1b[", "\x1bO"}) {
+        send(prefix);
+        std::this_thread::sleep_for(std::chrono::milliseconds(65));
+        tui.poll_once(0);
+        CHECK(tui.permission_request().active, "Incomplete sequence is discarded without a decision");
+        send("d");
+        CHECK(!tui.permission_request().active, "First key after truncated CSI/SS3 reaches modal");
+        tui.set_permission_request(modal);
+        tui.poll_once(0);
+    }
+    CHECK(decisions == 2, "Both requests denied exactly once");
+    decisions = 0;
+    send("\x1b");
+    for (int i = 0; i < 5 && !decisions; ++i) tui.poll_once(100);
+    CHECK(decisions == 1 && !tui.permission_request().active, "Standalone Escape denies once");
+    send("\x11");
+    CHECK(!tui.is_running(), "Ctrl-Q stops the poll loop");
+    tui.stop();
+    CHECK(tcgetattr(slave, &after) == 0, "Read restored terminal settings");
+    dup2(in, STDIN_FILENO);
+    dup2(out, STDOUT_FILENO);
+    close(in); close(out); close(slave); close(master);
+    CHECK(before.c_lflag == after.c_lflag && before.c_iflag == after.c_iflag &&
+          before.c_oflag == after.c_oflag && before.c_cflag == after.c_cflag &&
+          std::equal(std::begin(before.c_cc), std::end(before.c_cc), std::begin(after.c_cc)), "Ctrl-Q must restore the shell terminal settings");
+}
+
 void test_tui_snapshots() {
     YaverTui tui;
     TuiTelemetry tel;
@@ -367,6 +492,8 @@ int main() {
     test_tts_odd_fence_inside_think_regression();
     test_mascot_renderer();
     test_tui_snapshots();
+    test_incremental_chat();
+    test_pty_composer_and_restore();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All TTS, Mascot, and TUI tests passed!\n";

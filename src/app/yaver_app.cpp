@@ -798,9 +798,7 @@ void YaverApp::shutdown() {
     }
     popups_.close_all();
 
-    if (tui_.is_running()) {
-        tui_.stop();
-    }
+    tui_.stop();
     if (memory_) {
         save_bandit_state();
         if (engine_.is_ready()) {

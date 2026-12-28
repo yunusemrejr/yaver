@@ -260,7 +260,12 @@ void BackgroundMLSupervisor::start(const Library04K* lib,
 }
 
 void BackgroundMLSupervisor::stop() {
-    stop_req_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_req_.store(true, std::memory_order_release);
+        has_pending_prefetch_ = false;
+        pending_prefetch_query_.clear();
+    }
     cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -273,14 +278,32 @@ std::shared_ptr<const BgMlSnapshot> BackgroundMLSupervisor::snapshot() const noe
 }
 
 void BackgroundMLSupervisor::notify_typing(std::string_view partial_input) {
-    if (partial_input.size() > kMaxPrefetchQueryLen) {
-        partial_input = partial_input.substr(0, kMaxPrefetchQueryLen);
-    }
+    const size_t first = partial_input.find_first_not_of(" \t\n\r");
+    if (first != std::string_view::npos) partial_input.remove_prefix(first);
+    const bool useful = first != std::string_view::npos && partial_input.size() >= 4 &&
+                        partial_input.front() != '/' && partial_input.size() <= kMaxPrefetchQueryLen;
+    bool wake = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        // Coalesce: overwrite any stale pending query so queue stays O(1).
-        pending_prefetch_query_.assign(partial_input.data(), partial_input.size());
+        if (!useful || stop_req_.load(std::memory_order_relaxed)) {
+            pending_prefetch_query_.clear();
+            has_pending_prefetch_ = false;
+            return;
+        }
+        wake = !has_pending_prefetch_;
+        pending_prefetch_query_.assign(partial_input);
         has_pending_prefetch_ = true;
+        prefetch_after_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    }
+    if (wake) cv_.notify_one();
+}
+
+void BackgroundMLSupervisor::observe_turn(const BgMlObservation& obs) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        process_observation_locked(obs);
+        publish_snapshot_locked("turn");
+        health_check_req_ = true;
     }
     cv_.notify_one();
 }
@@ -288,6 +311,7 @@ void BackgroundMLSupervisor::notify_typing(std::string_view partial_input) {
 void BackgroundMLSupervisor::notify_observation(BgMlObservation obs) {
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (stop_req_.load(std::memory_order_relaxed)) return;
         if (obs_queue_.size() >= kMaxObsQueue) {
             obs_queue_.pop_front();
         }
@@ -330,24 +354,19 @@ void BackgroundMLSupervisor::worker_loop() {
 
         {
             std::unique_lock<std::mutex> lk(mu_);
-            const bool woken = cv_.wait_for(
-                lk,
-                std::chrono::milliseconds(idle_interval_ms_),
-                [this]() {
-                    return stop_req_.load(std::memory_order_relaxed) ||
-                           has_pending_prefetch_ ||
-                           !obs_queue_.empty() ||
-                           health_check_req_;
-                });
-
-            if (stop_req_.load(std::memory_order_relaxed)) {
-                break;
+            using namespace std::chrono;
+            const auto idle_at = steady_clock::now() + milliseconds(idle_interval_ms_);
+            while (!stop_req_.load(std::memory_order_relaxed) && obs_queue_.empty() &&
+                   !health_check_req_) {
+                const auto now = steady_clock::now();
+                timed_out = now >= idle_at;
+                if (timed_out || (has_pending_prefetch_ && now >= prefetch_after_)) break;
+                cv_.wait_until(lk, has_pending_prefetch_ ? std::min(idle_at, prefetch_after_) : idle_at);
             }
 
-            timed_out = !woken;
+            if (stop_req_.load(std::memory_order_relaxed) && obs_queue_.empty()) break;
             lib_ptr = lib_;
-
-            if (has_pending_prefetch_) {
+            if (has_pending_prefetch_ && steady_clock::now() >= prefetch_after_) {
                 prefetch_q = std::move(pending_prefetch_query_);
                 pending_prefetch_query_.clear();
                 has_pending_prefetch_ = false;
@@ -373,10 +392,7 @@ void BackgroundMLSupervisor::worker_loop() {
 
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stop_req_.load(std::memory_order_relaxed)) {
-                break;
-            }
-
+            // Finish the accepted batch even if stop() raced with decompression.
             ++state_.ticks;
             std::string_view event_label = "tick";
 

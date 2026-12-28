@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace yaver::knowledge;
@@ -304,7 +305,16 @@ void test_reranker_and_bg_supervisor_low_cpu() {
     sup.start(&lib, &reranker, 5000);
     CHECK(sup.is_running(), "Supervisor started");
 
-    // Prefetch test
+    // A submitted or cleared draft cancels speculative decompression.
+    sup.notify_typing("this text will be cleared");
+    sup.notify_typing("");
+    sup.notify_typing("  /kb stats");
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    CHECK(sup.snapshot()->prefetches_completed == 0, "Don't fetch cleared drafts or commands");
+    for (int i = 0; i < 10; ++i) {
+        sup.notify_typing("highlight capital " + std::to_string(i));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     sup.notify_typing("highlight capital letters text tool");
     // Feed steady high-reward baseline, then sudden drop to trigger CUSUM/Page-Hinkley drift
     for (int i = 0; i < 8; ++i) {
@@ -357,14 +367,15 @@ void test_reranker_and_bg_supervisor_low_cpu() {
                 snap->last_event.c_str());
 
     CHECK(snap->observations >= 18, "Processed all observations");
-    CHECK(snap->prefetches_completed >= 1, "Completed typing prefetch");
+    CHECK(snap->prefetches_completed == 1, "Rapid typing should prefetch only the final draft");
     CHECK(snap->drift_detected, "CUSUM/Page-Hinkley detected concept drift");
     CHECK(std::isfinite(snap->ema_reward) && std::isfinite(snap->cusum_stat),
           "Self-healing kept snapshot finite after NaN/Inf injection");
     CHECK(snap->bg_cpu_ratio < 0.02, "Background ML thread idle CPU must stay tiny (<2% even right after burst)");
 
     // Atomic state save/load roundtrip
-    const std::string st_path = "/tmp/test_bg_ml_state.json";
+    const auto st_path = (fs::temp_directory_path() /
+        ("test_bg_ml_" + std::to_string(getpid()) + ".json")).string();
     CHECK(sup.save_state(st_path), "save_state succeeded");
     BackgroundMLSupervisor sup2;
     CHECK(sup2.load_state(st_path), "load_state succeeded");
@@ -372,7 +383,11 @@ void test_reranker_and_bg_supervisor_low_cpu() {
     std::error_code ec;
     fs::remove(st_path, ec);
 
+    sup.observe_turn(BgMlObservation{});
+    CHECK(sup.snapshot()->observations == snap->observations + 1, "Turn is visible before checkpoint");
+    for (int i = 0; i < 24; ++i) sup.notify_observation(BgMlObservation{});
     sup.stop();
+    CHECK(sup.snapshot()->observations == snap->observations + 25, "Stop drains accepted observations");
     CHECK(!sup.is_running(), "Supervisor stopped cleanly");
 }
 

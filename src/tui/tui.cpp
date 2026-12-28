@@ -468,7 +468,6 @@ bool YaverTui::start() {
 
     if (!orig_termios_) orig_termios_ = new termios{};
     if (::tcgetattr(STDIN_FILENO, orig_termios_) != 0) return false;
-    has_orig_termios_ = true;
 
     termios raw = *orig_termios_;
     raw.c_iflag &= static_cast<tcflag_t>(~(BRKINT | ICRNL | INPCK | ISTRIP | IXON));
@@ -480,6 +479,7 @@ bool YaverTui::start() {
 
     if (::tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
 
+    has_orig_termios_ = true;
     g_saved_termios = *orig_termios_;
     std::atomic_signal_fence(std::memory_order_seq_cst);
     g_tty_active = 1;
@@ -505,7 +505,8 @@ bool YaverTui::start() {
 }
 
 void YaverTui::stop() {
-    if (!active_) {
+    // Ctrl-Q ends polling before shutdown restores the terminal.
+    if (!has_orig_termios_) {
         if (orig_termios_) {
             delete orig_termios_;
             orig_termios_ = nullptr;
@@ -545,7 +546,6 @@ void YaverTui::add_message(ChatMessage msg) {
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         messages_.push_back(std::move(msg));
-        ++chat_rev_;
     }
     dirty_.store(true, std::memory_order_release);
     wake();
@@ -557,9 +557,12 @@ void YaverTui::append_to_last_assistant(std::string_view delta) {
         if (messages_.empty() || messages_.back().role != MessageRole::ASSISTANT) {
             messages_.push_back({MessageRole::ASSISTANT, "YAVER", std::string(delta), {}, false, {}});
         } else {
+            if (cached_message_count_ == messages_.size()) {
+                cached_chat_lines_.resize(cached_tail_start_);
+                --cached_message_count_;
+            }
             messages_.back().content.append(delta);
         }
-        ++chat_rev_;
     }
     dirty_.store(true, std::memory_order_release);
     wake();
@@ -571,7 +574,7 @@ void YaverTui::toggle_think_blocks() {
         for (auto& m : messages_) {
             if (m.role == MessageRole::THINK) m.collapsed = !m.collapsed;
         }
-        ++chat_rev_;
+        cached_chat_width_ = 0;
     }
     dirty_.store(true, std::memory_order_release);
     wake();
@@ -581,7 +584,7 @@ void YaverTui::clear_messages() {
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         messages_.clear();
-        ++chat_rev_;
+        cached_chat_width_ = 0;
     }
     scroll_offset_ = 0;
     dirty_.store(true, std::memory_order_release);
@@ -591,6 +594,7 @@ void YaverTui::clear_messages() {
 void YaverTui::set_permission_request(const PermissionRequest& req) {
     {
         std::lock_guard<std::mutex> lock(state_mu_);
+        ++permission_generation_;
         permission_ = req;
     }
     dirty_.store(true, std::memory_order_release);
@@ -624,8 +628,23 @@ void YaverTui::set_input_text(std::string text) {
 
 bool YaverTui::poll_once(int timeout_ms) {
     if (!active_.load(std::memory_order_acquire)) return false;
-    const int clamped_ms = std::clamp(timeout_ms, 0, 1000);
+    using namespace std::chrono;
+    int cadence_ms;
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        const bool idle = !permission_.active && telemetry_.mascot_state == MascotState::IDLE &&
+                          !telemetry_.busy_streaming && !telemetry_.voice_speaking;
+        cadence_ms = idle ? 650 : 110;
+    }
+    const auto next_frame = last_anim_tp_ + milliseconds(cadence_ms);
+    const auto until_frame = ceil<milliseconds>(next_frame - steady_clock::now()).count();
+    int clamped_ms = std::min(std::clamp(timeout_ms, 0, 1000),
+                              static_cast<int>(std::max<int64_t>(0, until_frame)));
 
+    if (!esc_buf_.empty()) {
+        const auto remaining = ceil<milliseconds>(esc_deadline_ - steady_clock::now()).count();
+        clamped_ms = std::min(clamped_ms, static_cast<int>(std::max<int64_t>(0, remaining)));
+    }
     struct pollfd pfds[2]{};
     nfds_t nfds = 1;
     pfds[0].fd = STDIN_FILENO;
@@ -650,28 +669,21 @@ bool YaverTui::poll_once(int timeout_ms) {
         }
     }
 
+    if (!esc_buf_.empty() && steady_clock::now() >= esc_deadline_) {
+        if (esc_buf_.size() == 1) deny_pending_escape();
+        esc_buf_.clear();
+    }
+
     if (g_sigwinch) {
         g_sigwinch = 0;
         dirty_.store(true, std::memory_order_release);
     }
 
-    // Adaptive mascot cadence: ~1.5 Hz gentle blink when idle, ~9 Hz only while active.
-    bool anim_ticked = false;
-    {
-        MascotState cur_state = MascotState::IDLE;
-        bool busy_anim = false;
-        {
-            std::lock_guard<std::mutex> lock(state_mu_);
-            cur_state = permission_.active ? MascotState::PERMISSION_WAIT : telemetry_.mascot_state;
-            busy_anim = telemetry_.busy_streaming || telemetry_.voice_speaking;
-        }
-        const int cadence_ms = (cur_state == MascotState::IDLE && !busy_anim) ? 650 : 110;
-        const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_anim_tp_).count() >= cadence_ms) {
-            last_anim_tp_ = now;
-            ++tick_;
-            anim_ticked = true;
-        }
+    const auto now = steady_clock::now();
+    const bool anim_ticked = now >= next_frame;
+    if (anim_ticked) {
+        last_anim_tp_ = now;
+        ++tick_;
     }
 
     if (dirty_.load(std::memory_order_acquire) || anim_ticked) {
@@ -688,6 +700,8 @@ void YaverTui::render_now() {
     rows = std::max(8, rows);
 
     const bool resized = (cols != last_cols_ || rows != last_rows_);
+    // Updates arriving after this point must survive the current flush.
+    dirty_.store(false, std::memory_order_release);
     std::vector<std::string> curr = render_lines(cols, rows);
 
     std::string frame;
@@ -713,18 +727,14 @@ void YaverTui::render_now() {
     }
 
     bool perm_active = false;
-    bool busy_streaming = false;
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         perm_active = permission_.active;
-        busy_streaming = telemetry_.busy_streaming;
     }
 
-    // Position live cursor inside composer input line when no modal is open
-    if (!perm_active && rows >= 6 && !frame.empty()) {
-        const std::string_view before_cursor(input_buf_.data(), std::min(cursor_byte_, input_buf_.size()));
-        const int prompt_w = busy_streaming ? 5 : 4; // " ⚡❯ " vs "  ❯ "
-        const int cur_col = std::clamp(prompt_w + utf8_visual_width(before_cursor) + 1, 1, cols);
+    if (!perm_active && rows >= 6 && (!frame.empty() || last_cursor_col_ != composer_cursor_col_)) {
+        const int cur_col = composer_cursor_col_;
+        last_cursor_col_ = cur_col;
         char cpos[40];
         const int cn = std::snprintf(cpos, sizeof(cpos), "\x1b[%d;%dH\x1b[?25h", rows - 1, cur_col);
         if (cn > 0) frame.append(cpos, static_cast<size_t>(cn));
@@ -737,12 +747,24 @@ void YaverTui::render_now() {
     }
 
     prev_rows_ = std::move(curr);
-    dirty_.store(false, std::memory_order_release);
+}
+
+void YaverTui::deny_pending_escape() {
+    {
+        std::lock_guard<std::mutex> lock(state_mu_);
+        if (!permission_.active || permission_generation_ != esc_request_) return;
+        permission_ = {};
+    }
+    dirty_ = true;
+    if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
 }
 
 void YaverTui::handle_input_bytes(const char* buf, size_t n) {
+    const std::string before = input_buf_;
     for (size_t i = 0; i < n; ++i) {
         const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if (!partial_utf8_.empty() && (c & 0xc0) != 0x80) partial_utf8_.clear();
+        if (c == 0x03 || c == 0x11) esc_buf_.clear();
         if (!esc_buf_.empty()) {
             esc_buf_.push_back(static_cast<char>(c));
             // Complete CSI sequence when final byte in 0x40..0x7E arrives
@@ -763,38 +785,46 @@ void YaverTui::handle_input_bytes(const char* buf, size_t n) {
             }
             if (esc_buf_.size() >= 2 && esc_buf_[1] != '[' && esc_buf_[1] != 'O') {
                 esc_buf_.clear();
-                handle_key_byte(c);
+                if (esc_request_ != 0) deny_pending_escape();
+                else if (!permission_request().active) handle_key_byte(c);
             }
             continue;
         }
         if (c == 0x1b) {
             esc_buf_.push_back('\x1b');
-            // Standalone Esc (e.g. deny permission modal) if no following bytes
-            if (i + 1 == n && permission_.active) {
-                esc_buf_.clear();
-                permission_.active = false;
-                dirty_ = true;
-                if (callbacks_.on_permission_decision) callbacks_.on_permission_decision(false);
+            // A fragmented arrow sequence can start with a read containing only Escape.
+            std::lock_guard<std::mutex> lock(state_mu_);
+            esc_request_ = permission_.active ? permission_generation_ : 0;
+            esc_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            continue;
+        }
+        if (c >= 0x80) {
+            if (c >= 0xc2 && c <= 0xf4) {
+                partial_utf8_.assign(1, static_cast<char>(c));
+            } else if (!partial_utf8_.empty() && (c & 0xc0) == 0x80) {
+                partial_utf8_.push_back(static_cast<char>(c));
+                const auto lead = static_cast<unsigned char>(partial_utf8_[0]);
+                const size_t need = lead < 0xe0 ? 2 : (lead < 0xf0 ? 3 : 4);
+                if (partial_utf8_.size() == need) {
+                    const auto cp = decode_utf8(partial_utf8_, 0, need);
+                    if ((need != 3 || cp >= 0x800) && (need != 4 || cp >= 0x10000) &&
+                        !(cp >= 0xd800 && cp <= 0xdfff) && cp <= 0x10ffff &&
+                        !permission_request().active) {
+                        handle_utf8_insert(partial_utf8_);
+                    }
+                    partial_utf8_.clear();
+                }
             }
             continue;
         }
-        // Multi-byte UTF-8 sequence (Turkish ğ ş İ ı ö ü ç, etc.)
-        if (c >= 0xC0) {
-            size_t need = 1;
-            if ((c & 0xE0) == 0xC0) need = 2;
-            else if ((c & 0xF0) == 0xE0) need = 3;
-            else if ((c & 0xF8) == 0xF0) need = 4;
-            if (i + need <= n) {
-                handle_utf8_insert(std::string_view(buf + i, need));
-                i += need - 1;
-                continue;
-            }
-        }
         handle_key_byte(c);
+        if (!active_) break;
     }
+    if (input_buf_ != before && callbacks_.on_input_change) callbacks_.on_input_change(input_buf_);
 }
 
 void YaverTui::handle_escape_seq(std::string_view seq) {
+    if (permission_request().active) return;
     // SGR mouse wheel: \x1b[<64;x;yM (up) / \x1b[<65;x;yM (down)
     if (seq.starts_with("\x1b[<64;")) {
         scroll_by(3);
@@ -910,7 +940,6 @@ void YaverTui::handle_utf8_insert(std::string_view utf8_bytes) {
     input_buf_.insert(cursor_byte_, utf8_bytes);
     cursor_byte_ += utf8_bytes.size();
     dirty_.store(true, std::memory_order_release);
-    if (callbacks_.on_input_change) callbacks_.on_input_change(input_buf_);
 }
 
 void YaverTui::move_cursor_left() {
@@ -1179,16 +1208,14 @@ std::vector<std::string> YaverTui::build_hud_rail(int inner_h, const TuiTelemetr
 }
 
 const std::vector<std::string>& YaverTui::get_cached_chat_lines_locked(int width) const {
-    if (cached_chat_rev_ != chat_rev_ || cached_chat_width_ != width) {
-        cached_chat_lines_ = build_chat_lines_locked(width);
-        cached_chat_rev_ = chat_rev_;
+    auto& lines = cached_chat_lines_;
+    if (cached_chat_width_ != width) {
         cached_chat_width_ = width;
+        cached_message_count_ = 0;
+        lines.clear();
     }
-    return cached_chat_lines_;
-}
-
-std::vector<std::string> YaverTui::build_chat_lines_locked(int width) const {
-    std::vector<std::string> lines;
+    if (cached_message_count_ == messages_.size() && !lines.empty()) return lines;
+    if (cached_message_count_ == 0) lines.clear(); // discard the welcome message
     const int content_w = std::max(8, width - 4);
 
     if (messages_.empty()) {
@@ -1200,7 +1227,9 @@ std::vector<std::string> YaverTui::build_chat_lines_locked(int width) const {
         return lines;
     }
 
-    for (const auto& msg : messages_) {
+    for (; cached_message_count_ < messages_.size(); ++cached_message_count_) {
+        cached_tail_start_ = lines.size();
+        const auto& msg = messages_[cached_message_count_];
         switch (msg.role) {
             case MessageRole::USER: {
                 const std::string hdr = std::string(kFgCyan) + "▎ " + kBold +
@@ -1390,6 +1419,9 @@ std::vector<std::string> YaverTui::build_composer(int cols, const TuiTelemetry& 
     const std::string prompt_glyph = tel.busy_streaming
         ? (std::string(kBold) + kFgPink + "⚡❯ ")
         : (std::string(kBold) + kFgGreen + "❯ ");
+    const size_t start_byte = static_cast<size_t>(display_input.data() - input_buf_.data());
+    const auto before_cursor = display_input.substr(0, cursor_byte_ - start_byte);
+    composer_cursor_col_ = std::min(cols, 2 + utf8_visual_width(prompt_glyph) + utf8_visual_width(before_cursor));
     const std::string prompt_line = std::string(kBgComposer) + " " + prompt_glyph +
                                     kReset + kBgComposer + kFgText + std::string(display_input) + kReset;
     rows.push_back(pad_or_clip_ansi(prompt_line, cols));

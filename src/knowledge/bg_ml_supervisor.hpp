@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -92,6 +93,9 @@ public:
     void notify_observation(BgMlObservation obs);
     void trigger_health_check();
 
+    // Apply the turn before the app checkpoints its state. Expensive evolution stays off-thread.
+    void observe_turn(const BgMlObservation& obs);
+
     bool save_state(const std::string& path) const;
     bool load_state(const std::string& path);
     json::Value to_json() const;
@@ -121,12 +125,13 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
 
+    std::chrono::steady_clock::time_point prefetch_after_{};
     std::string pending_prefetch_query_;
     bool has_pending_prefetch_ = false;
     bool health_check_req_ = false;
     std::deque<BgMlObservation> obs_queue_;
 
-    // Internal mutable ML state (owned exclusively by worker under mu_)
+    // Internal mutable ML state (protected by mu_)
     BgMlSnapshot state_{};
     BgMlSnapshot healthy_state_{};
     float ph_mean_ = 0.5f;

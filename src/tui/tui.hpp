@@ -159,6 +159,7 @@ private:
     void handle_input_bytes(const char* buf, size_t n);
     void handle_escape_seq(std::string_view seq);
     void handle_key_byte(unsigned char c);
+    void deny_pending_escape();
     void handle_utf8_insert(std::string_view utf8_bytes);
     void move_cursor_left();
     void move_cursor_right();
@@ -172,7 +173,6 @@ private:
     std::vector<std::string> build_header(int cols, const TuiTelemetry& tel) const;
     std::vector<std::string> build_hud_rail(int inner_h, const TuiTelemetry& tel, bool perm_active) const;
     const std::vector<std::string>& get_cached_chat_lines_locked(int width) const;
-    std::vector<std::string> build_chat_lines_locked(int width) const;
     std::vector<std::string> build_composer(int cols, const TuiTelemetry& tel) const;
     void overlay_permission_modal(std::vector<std::string>& frame, int cols, int rows,
                                   const PermissionRequest& perm) const;
@@ -180,12 +180,12 @@ private:
     mutable std::mutex state_mu_;
     TuiTelemetry telemetry_{};
     std::vector<ChatMessage> messages_;
-    uint64_t chat_rev_ = 1;
     PermissionRequest permission_{};
     TuiCallbacks callbacks_{};
 
-    // Cached rendered chat lines (invalidated only when chat_rev_ or width changes)
-    mutable uint64_t cached_chat_rev_ = 0;
+    // The complete prefix stays valid while the last assistant card streams.
+    mutable size_t cached_message_count_ = 0;
+    mutable size_t cached_tail_start_ = 0;
     mutable int cached_chat_width_ = 0;
     mutable std::vector<std::string> cached_chat_lines_;
 
@@ -202,6 +202,12 @@ private:
     int history_index_ = -1; // -1 = editing new line
     std::string history_draft_;
     std::string esc_buf_;
+    std::chrono::steady_clock::time_point esc_deadline_{};
+    uint64_t esc_request_ = 0;
+    uint64_t permission_generation_ = 0;
+    std::string partial_utf8_;
+    mutable int composer_cursor_col_ = 1;
+    int last_cursor_col_ = 0;
 
     // Layout & rendering state
     bool hud_visible_ = true;
