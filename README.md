@@ -138,7 +138,8 @@ A single `12.96 MB` immutable `mmap`-able binary archive (`L04K` v1, ~68× small
 ### SOTA Non-Blocking Live Follow-Up Merging (`src/app/yaver_app.cpp`)
 
 - Turns execute on a dedicated worker thread while the main TUI thread remains responsive via `eventfd` wakeup.
-- Typing and submitting while YAVER is actively thinking, decoding, or calling tools **does not passively queue** behind turn completion: instant read-only slash commands (`/status`, `/kb`, `/popup list`, `/cpu`, `/hud`, `/voice`) run immediately, while follow-up messages merge live into the active task via `LiveSteeringChannel` (preserving completed tool outputs, live-patching open popups via `EVAL_JS`, rolling back only partial/unclosed `<tool_call>` or aborted prefill via `KvRingSnapshot`, and appending a valid ChatML steering continuation with 100% KV prefix reuse).
+- During generation, submit a follow-up to steer the active task. YAVER checks for interruptions between prefill layers. A cancelled prefill or incomplete tool call restores the previous copy-on-write KV pages, even after the ring wraps. Completed tool outputs stay in the continuation.
+- The KV ring allocates 16-token pages as needed. The second loop pass shares existing pages until it writes to them. The context limit and F16 precision stay the same.
 
 ### 6 Parallel DynamicML Plugins (`src/ml/dynamic_ml.hpp`)
 
@@ -173,6 +174,12 @@ Two-layer SiLU MLPs stored in `F32` inside `.yvr`. Input vector dim is `2064 = 2
 | `RouterEngine` | `eng.router` | `2064 -> 128 -> 10` | `[0..3]` softmax LoRA weights (`tools`, `code`, `multilingual`, `verify`), `[4..9]` sigmoid DynamicML plugin gates |
 | `LoopControllerEngine` | `eng.loop` | `2064 -> 64 -> 1` | Sigmoid probability of engaging `T=2` recurrent loop pass (threshold `0.5`) |
 | `TelemetryQualityEngine` | `eng.telemetry` | `2064 -> 64 -> 4` | `delta_temp` (`0.5*tanh`), `delta_top_p` (`0.25*tanh`), `verify_boost` (`sigmoid`), `recall_depth` (rounded `[1, 8]`) |
+
+### Personal and conversational recall
+
+With the offline library loaded, YAVER embeds new user turns locally and combines cosine similarity with SQLite FTS5 matches. Older text-only turns remain searchable. Each new request excludes its own freshly saved row. After restart, the prompt also includes recent conversation and relevant living notes.
+
+A direct statement such as `Call me Deniz.` sets a preference. `Actually, call me Güneş.` replaces it and `Don't call me Güneş.` retires the matching preference. The original conversation stays in history. Short, unambiguous questions such as `What should you call me?` and `What is my current project?` can use a saved fact directly, even without weights. A question with additional instructions takes the regular assistant path.
 
 ### 7 Living Markdown Knowledge Docs (`src/memory/jarvis_memory.hpp`)
 

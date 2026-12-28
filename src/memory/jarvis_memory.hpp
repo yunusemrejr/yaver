@@ -87,7 +87,12 @@ public:
     // embeddings + matching facts + living Markdown doc snippets + recent turns.
     std::string build_recall_context(std::string_view query,
                                      const std::vector<float>& query_emb = {},
-                                     size_t max_chars = 2400) const;
+                                     size_t max_chars = 2400,
+                                     int64_t before_turn = 0,
+                                     bool include_recent = true) const;
+
+    // Narrow, unambiguous questions about a saved personal fact.
+    std::string personal_answer(std::string_view query) const;
 
     // Post-turn atomic persistence hook: inserts turn, updates FTS5, increments
     // continuous lifetime counter, extracts lightweight facts, updates active_context.md
@@ -158,11 +163,14 @@ private:
                           double confidence,
                           const std::vector<float>& emb,
                           int64_t ts);
-    void extract_and_save_facts_locked(std::string_view user_text, int64_t ts);
+    bool extract_and_save_facts_locked(std::string_view user_text, int64_t ts);
     void update_active_context_locked(int64_t lifetime_count, int64_t now_ts);
     std::vector<MemoryHit> search_locked(std::string_view query,
                                          const std::vector<float>& query_emb,
-                                         size_t top_k) const;
+                                         size_t top_k,
+                                         int64_t before_turn = 0,
+                                         bool for_prompt = false) const;
+    std::string personal_answer_locked(std::string_view query) const;
     std::vector<TurnRecord> recent_turns_locked(size_t limit) const;
     std::vector<FactRecord> facts_locked(size_t limit) const;
     bool doc_read_locked(std::string_view name, std::string& out_content, std::string* err) const;

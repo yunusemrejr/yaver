@@ -140,7 +140,9 @@ private:
     void maybe_open_assisted_popup(std::string_view active_user_text,
                                    std::string_view assistant_output,
                                    bool wants_file_save);
-    std::string build_system_prompt(std::string_view user_text) const;
+    std::string build_system_prompt() const;
+    std::vector<float> memory_embedding(std::string_view text) const;
+    std::deque<std::string> pending_personal_queries_;
     bool handle_permission_request(const tools::PermissionRequest& req);
     void refresh_telemetry(tui::MascotState mascot_state, std::string_view status_note = "");
     void capture_engine_telemetry();

@@ -150,6 +150,70 @@ void test_jarvis_memory_persistence(const fs::path& dir) {
     }
 }
 
+void test_memory_corrections(const fs::path& dir) {
+    {
+        memory::JarvisMemory store(dir.string());
+        store.record_turn_and_persist("user", "Call me Robin.");
+        store.record_turn_and_persist("user", "Actually, call me Güneş.");
+        store.record_turn_and_persist("user", "Don’t call me Robin.");
+        store.record_turn_and_persist("user", "Translate 'call me Alex' into German.");
+        store.record_turn_and_persist("user", "My name is not Alex.");
+        store.record_turn_and_persist("user", "What if I prefer coffee?");
+        store.save_fact("editor", "old_editor", "settings", .95, {1, 0});
+        store.save_fact("editor", "new_editor", "settings", .95);
+    }
+    memory::JarvisMemory restored(dir.string());
+    restored.record_turn_and_persist("user", "Translate this passage:\nCall me Morgan.");
+    const auto facts = restored.get_facts();
+    bool name_ok = false;
+    for (const auto& fact : facts) {
+        if (fact.key == "user_preferred_name") name_ok = fact.value == "Güneş";
+        check(fact.key != "user_name" && fact.key != "user_preference",
+              "Questions and negatives must not become durable preferences");
+    }
+    check(name_ok, "Latest explicit name survives negation, quoted text, UTF-8 and restart");
+    check(restored.search_memory("unrelated", {1, 0}).empty(),
+          "Overwriting a fact must invalidate its old semantic vector");
+    const auto recall = restored.build_recall_context("What should you call me?", {}, 500);
+    check(recall.find("Güneş") != std::string::npos && recall.find("Robin") == std::string::npos &&
+          recall.find("Alex") == std::string::npos, "Personal recall should prefer the current name");
+    restored.record_turn_and_persist("user", "Call me First.");
+    restored.record_turn_and_persist("assistant", "Hello First!");
+    restored.record_turn_and_persist("user", "Call me Second.");
+    const auto changed = restored.build_recall_context("name", {}, 800);
+    check(changed.find("First") == std::string::npos && changed.find("Second") != std::string::npos,
+          "Superseded declarations and their acknowledgements must not compete with the current fact");
+    restored.record_turn_and_persist("user", "Don't call me Second.");
+    check(restored.personal_answer("What should you call me?").empty() &&
+          restored.build_recall_context("name", {}, 800).find("Second") == std::string::npos,
+          "Matching retraction must retire the old name");
+    restored.record_turn_and_persist("user", "Call me Third.");
+    check(restored.personal_answer("What should you call me?").find("Third") != std::string::npos,
+          "A new preference can follow an explicit retraction");
+}
+
+void test_prompt_recall(const fs::path& dir) {
+    memory::JarvisMemory store(dir.string());
+    const std::vector<float> query{1, 0, 0};
+    const auto current = store.record_turn_and_persist("user", "unique current request", "", "", query);
+    check(store.build_recall_context("unique current request", query, 500, current).empty(),
+          "Fresh context should not contain the current request or default doc templates");
+    store.record_turn_and_persist("user", "Plum orchard irrigation schedule", "", "", {0, 1, 0});
+    for (int i = 0; i < 7; ++i) store.record_turn_and_persist("assistant", "unrelated message");
+    store.record_turn_and_persist("assistant", "partial generation", "", "{\"aborted\":true}");
+    const auto ask = store.record_turn_and_persist("user", "watering fruit trees", "", "", {0, 1, 0});
+    const auto warm = store.build_recall_context("watering fruit trees", {0, 1, 0}, 300, ask, false);
+    check(warm.find("Plum orchard") != std::string::npos && warm.find("watering") == std::string::npos &&
+          warm.find("unrelated") == std::string::npos, "Semantic history reaches a later turn without echo");
+    const auto cold = store.build_recall_context("watering fruit trees", {0, 1, 0}, 1000, ask, true);
+    check(cold.find("partial generation") == std::string::npos, "Cancelled replies must stay out of context");
+    check(store.build_recall_context("unknown", {}, 7, ask, true).size() <= 7, "Tiny recall budget");
+    store.record_turn_and_persist("user", "I prefer tea. Actually, I prefer coffee.");
+    store.record_turn_and_persist("user", "```text\nI prefer juice.\n```");
+    const auto facts = store.get_facts();
+    check(facts.size() == 1 && facts.front().value == "coffee", "Last declaration wins, fenced examples ignored");
+}
+
 void test_delete_shield_and_permissions(const fs::path& ws, const fs::path& data_dir) {
     tools::ConnectivityMonitor net(false); // keep offline/no background thread
     memory::JarvisMemory mem(data_dir.string());
@@ -646,6 +710,8 @@ int main() {
 
     test_mini_json();
     test_jarvis_memory_persistence(mem_dir);
+    test_memory_corrections(base / "corrections");
+    test_prompt_recall(base / "recall");
     test_delete_shield_and_permissions(ws_dir, rt_data);
     test_doc_reader(docs_dir);
     test_tool_call_parser();

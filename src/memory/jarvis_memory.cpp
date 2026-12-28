@@ -1,6 +1,7 @@
 #include "memory/jarvis_memory.hpp"
 
 #include "tools/proc_util.hpp"
+#include "tools/mini_json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -73,12 +74,13 @@ std::string sanitize_single_line(std::string_view sv, size_t max_bytes) {
         }
         if (out.size() >= max_bytes) break;
     }
-    // Trim trailing UTF-8 continuation bytes if cut mid-codepoint.
-    while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0u) == 0x80u) {
-        out.pop_back();
-    }
-    if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0u) == 0xC0u) {
-        out.pop_back();
+    // A complete final codepoint can end in a continuation byte too.
+    if (!out.empty() && out.size() == max_bytes) {
+        size_t start = out.size() - 1;
+        while (start && (static_cast<unsigned char>(out[start]) & 0xc0u) == 0x80u) --start;
+        const auto lead = static_cast<unsigned char>(out[start]);
+        const size_t width = lead < 0xc0 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+        if (out.size() - start < width) out.resize(start);
     }
     return trim_copy(out);
 }
@@ -247,6 +249,7 @@ bool JarvisMemory::init_schema() {
         );
 
         CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts);
+        CREATE INDEX IF NOT EXISTS idx_turns_vectors ON turns(id) WHERE emb IS NOT NULL;
 
         CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
             content,
@@ -655,7 +658,8 @@ bool JarvisMemory::save_fact_locked(std::string_view key,
             "ON CONFLICT(key) DO UPDATE SET "
             "ts=excluded.ts, value=excluded.value, category=excluded.category, "
             "confidence=excluded.confidence, "
-            "emb=CASE WHEN excluded.emb IS NOT NULL THEN excluded.emb ELSE facts.emb END;",
+            "emb=CASE WHEN excluded.value=facts.value THEN COALESCE(excluded.emb, facts.emb) "
+            "ELSE excluded.emb END;",
             -1, &raw, nullptr) != SQLITE_OK) {
         last_error_ = sqlite3_errmsg(db_);
         return false;
@@ -692,8 +696,16 @@ bool JarvisMemory::save_fact(std::string_view key,
     return true;
 }
 
-void JarvisMemory::extract_and_save_facts_locked(std::string_view user_text, int64_t ts) {
-    const std::string low = ascii_lower(user_text);
+namespace {
+
+struct Declaration {
+    const char* key;
+    std::string value;
+    const char* category;
+    double confidence;
+};
+
+std::vector<Declaration> declarations_in(std::string_view user_text) {
     struct Pattern {
         const char* prefix;
         const char* key;
@@ -701,6 +713,12 @@ void JarvisMemory::extract_and_save_facts_locked(std::string_view user_text, int
         double confidence;
     };
     static constexpr Pattern kPatterns[] = {
+        {"don't call me ", "user_preferred_name", "identity", 0},
+        {"don’t call me ", "user_preferred_name", "identity", 0},
+        {"do not call me ", "user_preferred_name", "identity", 0},
+        {"stop calling me ", "user_preferred_name", "identity", 0},
+        {"my name is not ", "user_name", "identity", 0},
+        {"i no longer prefer ", "user_preference", "preference", 0},
         {"my name is ", "user_name", "identity", 0.90},
         {"call me ", "user_preferred_name", "identity", 0.85},
         {"i prefer ", "user_preference", "preference", 0.78},
@@ -713,26 +731,104 @@ void JarvisMemory::extract_and_save_facts_locked(std::string_view user_text, int
         {"decision: ", "last_decision", "decision", 0.88},
     };
 
-    for (const auto& p : kPatterns) {
-        const size_t pos = low.find(p.prefix);
-        if (pos == std::string::npos) continue;
-        // Require start-of-string or whitespace/punctuation boundary before prefix.
-        if (pos > 0 && std::isalnum(static_cast<unsigned char>(low[pos - 1]))) continue;
-        const size_t val_start = pos + std::strlen(p.prefix);
-        size_t val_end = user_text.find_first_of("\r\n;", val_start);
-        if (val_end == std::string_view::npos) val_end = user_text.size();
-        // Stop at sentence period if followed by space or end.
-        for (size_t i = val_start; i < val_end; ++i) {
-            if (user_text[i] == '.' && (i + 1 >= val_end || std::isspace(static_cast<unsigned char>(user_text[i + 1])))) {
-                val_end = i;
-                break;
-            }
+    // Accept declarations at sentence boundaries only, never embedded examples.
+    // Later corrections in the same message supersede earlier declarations.
+    std::vector<Declaration> declarations;
+    for (size_t start = 0; start < user_text.size();) {
+        size_t end = user_text.find_first_of("\r\n;.!?", start);
+        while (end != std::string_view::npos && user_text[end] == '.' &&
+               end + 1 < user_text.size() && !std::isspace(static_cast<unsigned char>(user_text[end + 1]))) {
+            end = user_text.find_first_of("\r\n;.!?", end + 1);
         }
-        const std::string val = sanitize_single_line(user_text.substr(val_start, val_end - val_start), 200);
-        if (val.size() >= 2) {
-            (void)save_fact_locked(p.key, val, p.category, p.confidence, {}, ts);
+        const auto line = user_text.substr(start, end - start);
+        const bool question = end != std::string_view::npos && user_text[end] == '?';
+        start = end == std::string_view::npos ? user_text.size() : end + 1;
+        if (question || line.size() > 1024 || line.find("```") != std::string_view::npos) break;
+        const std::string sentence = trim_copy(line);
+        std::string_view claim(sentence);
+        std::string low = ascii_lower(claim);
+        if (low.empty() || low == "hello" || low == "hi") continue;
+        for (std::string_view prefix : {"actually, ", "correction: ", "please "}) {
+            if (!low.starts_with(prefix)) continue;
+            claim.remove_prefix(prefix.size());
+            low.erase(0, prefix.size());
+        }
+        bool recognized = false;
+        for (const auto& p : kPatterns) {
+            if (!low.starts_with(p.prefix)) continue;
+            const auto value = sanitize_single_line(claim.substr(std::strlen(p.prefix)), 200);
+            const auto normalized = ascii_lower(value);
+            if (value.size() < 2 || normalized.starts_with("not ") || normalized == "not" ||
+                normalized.starts_with("never ") || normalized.starts_with("if ")) break;
+            declarations.push_back({p.key, value, p.category, p.confidence});
+            recognized = true;
+            break;
+        }
+        // A request followed by source text (translation, quotation, code)
+        // must not teach the assistant facts about the speaker.
+        if (!recognized) break;
+    }
+    return declarations;
+}
+
+} // namespace
+
+bool JarvisMemory::extract_and_save_facts_locked(std::string_view user_text, int64_t ts) {
+    for (const auto& f : declarations_in(user_text)) {
+        if (f.confidence > 0) {
+            if (!save_fact_locked(f.key, f.value, f.category, f.confidence, {}, ts)) return false;
+            continue;
+        }
+        // Keep the historical row and transcript, but retire a matching
+        // retraction from active recall. A later statement reuses the key.
+        sqlite3_stmt* raw = nullptr;
+        if (sqlite3_prepare_v2(db_, "UPDATE facts SET category='_retracted',confidence=0,emb=NULL "
+                                    "WHERE key=?1 AND value=?2 COLLATE NOCASE", -1, &raw, nullptr) != SQLITE_OK) {
+            last_error_ = sqlite3_errmsg(db_);
+            return false;
+        }
+        StmtGuard stmt(raw);
+        sqlite3_bind_text(stmt, 1, f.key, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, f.value.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            last_error_ = sqlite3_errmsg(db_);
+            return false;
         }
     }
+    return true;
+}
+
+std::string JarvisMemory::personal_answer(std::string_view query) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return db_ ? personal_answer_locked(query) : "";
+}
+
+std::string JarvisMemory::personal_answer_locked(std::string_view query) const {
+    if (query.size() > 100) return {};
+    auto q = ascii_lower(trim_copy(query));
+    while (!q.empty() && (q.back() == '?' || q.back() == '.' || q.back() == '!')) q.pop_back();
+    const bool preferred = q == "what should you call me" || q == "what do you call me" ||
+                           q == "what did i ask you to call me";
+    const bool name = q == "what is my name" || q == "what's my name" || q == "do you remember my name";
+    const bool project = q == "what am i working on" || q == "what is my current project";
+    if (!preferred && !name && !project) return {};
+    const char* key = project ? "active_project" : preferred ? "user_preferred_name" : "user_name";
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT key,value FROM facts WHERE category!='_retracted' AND (key=?1 OR key=?2) "
+                                "ORDER BY key=?1 DESC LIMIT 1", -1, &raw, nullptr) != SQLITE_OK) return {};
+    StmtGuard stmt(raw);
+    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, project ? key : preferred ? "user_name" : "user_preferred_name", -1, SQLITE_STATIC);
+    if (sqlite3_step(stmt) != SQLITE_ROW) return {};
+    const auto* k = sqlite3_column_text(stmt, 0);
+    const auto* v = sqlite3_column_text(stmt, 1);
+    if (!k || !v) return {};
+    const std::string_view stored_key(reinterpret_cast<const char*>(k));
+    const auto value = sanitize_single_line(reinterpret_cast<const char*>(v), 200);
+    if (value.empty()) return {};
+    if (project) return "You told me you were working on " + value + ".";
+    if (stored_key == "user_preferred_name") return "You asked me to call you " + value + ".";
+    return "You told me your name is " + value + ".";
 }
 
 void JarvisMemory::update_active_context_locked(int64_t lifetime_count, int64_t now_ts) {
@@ -816,10 +912,9 @@ int64_t JarvisMemory::record_turn_and_persist(const TurnRecord& turn) {
         (void)exec_sql(db_, "ROLLBACK;");
         return -1;
     }
-    cached_lifetime_turns_.store(count, std::memory_order_relaxed);
-
-    if (ascii_lower(turn.role) == "user") {
-        extract_and_save_facts_locked(turn.content, now_ts);
+    if (ascii_lower(turn.role) == "user" && !extract_and_save_facts_locked(turn.content, now_ts)) {
+        (void)exec_sql(db_, "ROLLBACK;");
+        return -1;
     }
 
     if (!exec_sql(db_, "COMMIT;", &last_error_)) {
@@ -827,6 +922,7 @@ int64_t JarvisMemory::record_turn_and_persist(const TurnRecord& turn) {
         return -1;
     }
 
+    cached_lifetime_turns_.store(count, std::memory_order_relaxed);
     update_active_context_locked(count, now_ts);
 
     // Every 25 lifetime turns, append a compact milestone entry to episodic_archive.md.
@@ -909,7 +1005,7 @@ std::vector<FactRecord> JarvisMemory::facts_locked(size_t limit) const {
     if (sqlite3_prepare_v2(
             db_,
             "SELECT id, ts, key, value, category, confidence "
-            "FROM facts ORDER BY confidence DESC, ts DESC LIMIT ?1;",
+            "FROM facts WHERE category!='_retracted' ORDER BY confidence DESC, ts DESC LIMIT ?1;",
             -1, &raw, nullptr) != SQLITE_OK) {
         return out;
     }
@@ -940,7 +1036,8 @@ std::vector<FactRecord> JarvisMemory::get_facts(size_t limit) const {
 
 std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
                                                    const std::vector<float>& query_emb,
-                                                   size_t top_k) const {
+                                                   size_t top_k, int64_t before_turn,
+                                                   bool for_prompt) const {
     if (!db_ || top_k == 0) return {};
 
     std::unordered_map<int64_t, MemoryHit> turn_hits;
@@ -954,12 +1051,14 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
                 db_,
                 "SELECT t.id, t.ts, t.role, t.content, bm25(turns_fts) AS rank "
                 "FROM turns_fts JOIN turns t ON t.id = turns_fts.rowid "
-                "WHERE turns_fts MATCH ?1 "
-                "ORDER BY rank ASC LIMIT ?2;",
+                "WHERE turns_fts MATCH ?1 AND (?3=0 OR t.id<?3) AND (?4=0 OR t.role='user') "
+                "ORDER BY rank ASC, t.id DESC LIMIT ?2;",
                 -1, &raw, nullptr) == SQLITE_OK) {
             StmtGuard stmt(raw);
             sqlite3_bind_text(stmt, 1, fts_q.data(), static_cast<int>(fts_q.size()), SQLITE_TRANSIENT);
             sqlite3_bind_int64(stmt, 2, static_cast<int64_t>(std::max<size_t>(top_k * 3, 24)));
+            sqlite3_bind_int64(stmt, 3, before_turn);
+            sqlite3_bind_int(stmt, 4, for_prompt);
             while (sqlite3_step(stmt) == SQLITE_ROW) {
                 MemoryHit h;
                 h.source = "turn";
@@ -986,35 +1085,54 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
         sqlite3_stmt* raw = nullptr;
         if (sqlite3_prepare_v2(
                 db_,
-                "SELECT id, ts, role, content, emb FROM turns "
-                "WHERE emb IS NOT NULL ORDER BY id DESC LIMIT 4096;",
+                "SELECT id, emb FROM turns WHERE emb IS NOT NULL AND (?1=0 OR id<?1) "
+                "AND (?2=0 OR role='user') ORDER BY id DESC LIMIT 4096;",
                 -1, &raw, nullptr) == SQLITE_OK) {
             StmtGuard stmt(raw);
+            sqlite3_bind_int64(stmt, 1, before_turn);
+            sqlite3_bind_int(stmt, 2, for_prompt);
+            std::vector<std::pair<double, int64_t>> candidates;
+            std::vector<float> vec(query_emb.size());
             while (sqlite3_step(stmt) == SQLITE_ROW) {
-                const void* blob = sqlite3_column_blob(stmt, 4);
-                const int nbytes = sqlite3_column_bytes(stmt, 4);
-                const auto vec = blob_to_vec(blob, nbytes);
+                const void* blob = sqlite3_column_blob(stmt, 1);
+                const int bytes = sqlite3_column_bytes(stmt, 1);
+                if (!blob || static_cast<size_t>(bytes) != vec.size() * sizeof(float)) continue;
+                std::memcpy(vec.data(), blob, bytes);
                 const double cos = cosine_sim(query_emb, vec);
                 if (cos <= 0.05) continue;
-                const int64_t id = sqlite3_column_int64(stmt, 0);
-                auto it = turn_hits.find(id);
-                if (it != turn_hits.end()) {
+                const auto id = sqlite3_column_int64(stmt, 0);
+                if (auto it = turn_hits.find(id); it != turn_hits.end()) {
                     it->second.cosine_score = cos;
                     it->second.score += 0.65 * cos;
-                } else {
+                } else if (!for_prompt || cos >= 0.55) {
+                    candidates.emplace_back(cos, id);
+                }
+            }
+            // Only fetch text for the best semantic matches. Long transcripts
+            // should not be materialized for every comparison.
+            const size_t n = std::min(top_k, candidates.size());
+            std::partial_sort(candidates.begin(), candidates.begin() + n, candidates.end(), std::greater<>());
+            sqlite3_stmt* hit_raw = nullptr;
+            if (n && sqlite3_prepare_v2(db_, "SELECT ts,role,content FROM turns WHERE id=?1",
+                                       -1, &hit_raw, nullptr) == SQLITE_OK) {
+                StmtGuard hit(hit_raw);
+                for (size_t i = 0; i < n; ++i) {
+                    const auto [cos, id] = candidates[i];
+                    sqlite3_reset(hit);
+                    sqlite3_bind_int64(hit, 1, id);
+                    if (sqlite3_step(hit) != SQLITE_ROW) continue;
+                    const auto* role = sqlite3_column_text(hit, 1);
+                    const auto* body = sqlite3_column_text(hit, 2);
+                    if (!body || !role) continue;
                     MemoryHit h;
                     h.source = "turn";
                     h.id = id;
-                    h.ts = sqlite3_column_int64(stmt, 1);
-                    const unsigned char* role_p = sqlite3_column_text(stmt, 2);
-                    const int role_n = sqlite3_column_bytes(stmt, 2);
-                    const unsigned char* cnt_p = sqlite3_column_text(stmt, 3);
-                    const int cnt_n = sqlite3_column_bytes(stmt, 3);
-                    h.label = (role_p && role_n > 0) ? std::string(reinterpret_cast<const char*>(role_p), static_cast<size_t>(role_n)) : "";
-                    h.content = (cnt_p && cnt_n > 0) ? std::string(reinterpret_cast<const char*>(cnt_p), static_cast<size_t>(cnt_n)) : "";
+                    h.ts = sqlite3_column_int64(hit, 0);
+                    h.label = reinterpret_cast<const char*>(role);
+                    h.content.assign(reinterpret_cast<const char*>(body), sqlite3_column_bytes(hit, 2));
                     h.cosine_score = cos;
                     h.score = 0.65 * cos;
-                    turn_hits.insert_or_assign(id, std::move(h));
+                    turn_hits.emplace(id, std::move(h));
                 }
             }
         }
@@ -1026,7 +1144,7 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
         if (sqlite3_prepare_v2(
                 db_,
                 "SELECT id, ts, key, value, category, confidence, emb "
-                "FROM facts ORDER BY confidence DESC, ts DESC LIMIT 512;",
+                "FROM facts WHERE category!='_retracted' ORDER BY confidence DESC, ts DESC LIMIT 512;",
                 -1, &raw, nullptr) == SQLITE_OK) {
             StmtGuard stmt(raw);
             while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -1070,8 +1188,10 @@ std::vector<MemoryHit> JarvisMemory::search_locked(std::string_view query,
     for (auto& h : fact_hits) combined.push_back(std::move(h));
 
     std::sort(combined.begin(), combined.end(), [](const MemoryHit& a, const MemoryHit& b) {
-        if (std::abs(a.score - b.score) > 1e-6) return a.score > b.score;
-        return a.ts > b.ts;
+        if (a.score != b.score) return a.score > b.score;
+        if (a.ts != b.ts) return a.ts > b.ts;
+        if (a.source != b.source) return a.source < b.source;
+        return a.id > b.id;
     });
     if (combined.size() > top_k) combined.resize(top_k);
     return combined;
@@ -1086,88 +1206,101 @@ std::vector<MemoryHit> JarvisMemory::search_memory(std::string_view query,
 
 std::string JarvisMemory::build_recall_context(std::string_view query,
                                                const std::vector<float>& query_emb,
-                                               size_t max_chars) const {
-    if (max_chars == 0) return "";
+                                               size_t max_chars, int64_t before_turn,
+                                               bool include_recent) const {
+    if (!max_chars) return {};
     std::lock_guard<std::mutex> lock(mu_);
-    if (!db_) return "";
+    if (!db_) return {};
+
+    const auto personal = personal_answer_locked(query);
+    if (!personal.empty()) return truncate_utf8(personal, max_chars);
 
     std::string out;
-    out.reserve(std::min<size_t>(max_chars, 4096));
+    out.reserve(std::min<size_t>(max_chars, 2048));
+    auto append = [&](std::string_view text) {
+        if (out.size() >= max_chars) return;
+        out += truncate_utf8(text, max_chars - out.size());
+    };
+    const auto recent = recent_turns_locked(6);
+    std::set<int64_t> recent_ids;
+    for (const auto& t : recent) {
+        if (!before_turn || t.id < before_turn) recent_ids.insert(t.id);
+    }
 
-    auto append_bounded = [&](std::string_view section) {
-        if (section.empty() || out.size() >= max_chars) return;
-        const size_t avail = max_chars - out.size();
-        if (section.size() <= avail) {
-            out.append(section);
-        } else if (avail > 3) {
-            out.append(truncate_utf8(section, avail));
+    // Saved facts outrank messages. Avoid echoing a just-recorded query or
+    // duplicating recent messages already present in the active KV window.
+    const auto hits = search_locked(query, query_emb, 8, before_turn, true);
+    std::set<std::string> included;
+    auto add_fact = [&](const std::string& key, const std::string& value) {
+        if (included.insert(key).second) {
+            append("[fact:" + sanitize_single_line(key, 64) + "] " + sanitize_single_line(value, 180) + "\n");
         }
     };
-
-    const int64_t lturns = [&]() -> int64_t {
-        try { return static_cast<int64_t>(std::stoll(get_state_locked("lifetime_turns", "0"))); } catch (...) { return 0; }
-    }();
-    append_bounded("[JARVIS_MEMORY lifetime_turns=" + std::to_string(lturns) + "]\n");
-
-    // 1. Retrieved facts + BM25/cosine matched turns.
-    const auto hits = search_locked(query, query_emb, 8);
-    if (!hits.empty()) {
-        std::string sec = "### Relevant Recall\n";
-        for (const auto& h : hits) {
-            if (h.source == "fact") {
-                sec += "- [fact:" + h.label + "] " + sanitize_single_line(h.content, 200) + "\n";
-            } else {
-                sec += "- [turn#" + std::to_string(h.id) + " " + h.label + "] " +
-                       sanitize_single_line(h.content, 220) + "\n";
+    const auto facts = facts_locked(64);
+    auto superseded = [&](std::string_view text) {
+        for (const auto& claim : declarations_in(text)) {
+            if (claim.confidence == 0 || std::none_of(facts.begin(), facts.end(), [&](const FactRecord& f) {
+                    return f.key == claim.key && f.value == claim.value;
+                })) return true;
+        }
+        return false;
+    };
+    if (include_recent) {
+        for (const auto& f : facts) {
+            if (f.category == "identity" || f.category == "preference" || f.key == "active_project") {
+                add_fact(f.key, f.value);
             }
         }
-        append_bounded(sec);
     }
-
-    // 2. Living docs snippets (compact budget per doc).
-    std::string docs_sec;
-    const char* priority_docs[] = {"user_profile.md", "projects.md", "decisions_log.md", "tool_lessons.md"};
-    for (const char* name : priority_docs) {
-        if (out.size() + docs_sec.size() >= max_chars) break;
-        std::string txt = read_file_bounded(fs::path(docs_dir_) / name, 16384);
-        if (txt.empty()) continue;
-        // Pick matching lines if query is non-empty, else top summary lines.
-        std::istringstream iss(txt);
-        std::string line;
-        std::string picked;
-        int lines_added = 0;
-        while (std::getline(iss, line) && lines_added < 3) {
-            std::string trimmed = trim_copy(line);
-            if (trimmed.empty() || trimmed[0] == '#') continue;
-            if (!query.empty() && token_overlap_score(query, trimmed) <= 0.0 && name != priority_docs[0]) {
-                continue;
-            }
-            picked += "  " + sanitize_single_line(trimmed, 160) + "\n";
-            ++lines_added;
-        }
-        if (!picked.empty()) {
-            docs_sec += "- [" + std::string(name) + "]\n" + picked;
-        }
+    for (const auto& h : hits) {
+        if (h.source == "fact") add_fact(h.label, h.content);
     }
-    if (!docs_sec.empty()) {
-        append_bounded("### Living Docs\n" + docs_sec);
-    }
-
-    // 3. Recent turns for immediate conversational continuity.
-    const auto recent = recent_turns_locked(4);
-    if (!recent.empty()) {
-        std::string rec = "### Recent Turns\n";
+    if (include_recent) {
+        bool obsolete = false;
         for (const auto& t : recent) {
-            rec += "- [" + std::to_string(t.id) + " " + t.role + "] " +
-                   sanitize_single_line(t.content, 180) + "\n";
+            if (!recent_ids.count(t.id) || t.content.empty()) continue;
+            if (t.role == "user") obsolete = superseded(t.content);
+            if (obsolete) continue;
+            json::Value meta;
+            if (!t.metadata.empty() && json::parse(t.metadata, meta, nullptr) &&
+                (meta.at("aborted").as_bool() || meta.at("no_weights").as_bool() ||
+                 meta.at("local_recall").as_bool())) continue;
+            if (t.role == "assistant" && t.content.starts_with("YAVER is running in no-weights mode")) continue;
+            append("[" + t.role + "] " + sanitize_single_line(t.content, 160) + "\n");
         }
-        append_bounded(rec);
+    }
+    size_t historical = 0;
+    for (const auto& h : hits) {
+        if (h.source != "turn" || recent_ids.count(h.id) || h.content == query) continue;
+        if ((h.bm25_score < 0.01 && h.cosine_score < 0.55) || superseded(h.content)) continue;
+        append("[earlier user] " + sanitize_single_line(h.content, 180) + "\n");
+        if (++historical == 2) break;
     }
 
-    if (out.size() > max_chars) {
-        out = truncate_utf8(out, max_chars);
+    // Only actual additions to the living documents belong in model context.
+    for (const char* name : {"user_profile.md", "projects.md", "decisions_log.md", "tool_lessons.md"}) {
+        if (out.size() >= max_chars) break;
+        std::string txt = read_file_bounded(fs::path(docs_dir_) / name, 16384);
+        const auto boilerplate = default_doc_template(name);
+        if (txt.starts_with(boilerplate)) txt.erase(0, boilerplate.size());
+        std::istringstream lines(txt);
+        std::string line;
+        int picked = 0;
+        while (std::getline(lines, line) && picked < 2) {
+            const auto trimmed = trim_copy(line);
+            if (trimmed.empty() || trimmed.front() == '#') continue;
+            const bool profile = include_recent && std::string_view(name) == "user_profile.md";
+            if (!profile && token_overlap_score(query, trimmed) <= 0.0) continue;
+            append("[" + std::string(name) + "] " + sanitize_single_line(trimmed, 160) + "\n");
+            ++picked;
+        }
     }
-    return out;
+    if (out.empty()) return {};
+    if (include_recent) {
+        const auto lifetime = get_state_locked("lifetime_turns", "0");
+        out = "[JARVIS_MEMORY lifetime_turns=" + lifetime + "]\n" + out;
+    }
+    return truncate_utf8(out, max_chars);
 }
 
 std::vector<std::string> JarvisMemory::doc_list() const {

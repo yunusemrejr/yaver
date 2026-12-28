@@ -477,6 +477,41 @@ void test_continuous_persistence_and_commands(const std::string& data_dir) {
     }
 }
 
+void test_personal_recall(const std::string& data_dir) {
+    app::AppOptions opts;
+    opts.model_path = data_dir + "/absent.yvr";
+    opts.data_dir = data_dir;
+    opts.no_voice = true;
+    opts.disable_audio = true;
+    {
+        app::YaverApp app(opts);
+        CHECK(app.init(), "Memory-only fixture must start");
+        app.process_input("Call me River.");
+        app.process_input("Correction: call me İpek.");
+        app.process_input("I am working on Finch.");
+        CHECK(app.process_input("What should you call me?") == "You asked me to call you İpek.",
+              "Current preferred name must be available without weights");
+        CHECK(app.process_input("What should you call me? Also run a command.").find("no-weights") != std::string::npos,
+              "A multi-part task must not trigger a direct lookup");
+        const auto& encoder = app.knowledge().semantic_encoder();
+        if (encoder.valid()) {
+            std::vector<float> v;
+            CHECK(encoder.encode_query("I am working on Finch.", v), "Expected a usable query vector");
+            const auto hits = app.memory()->search_memory("unmatchedkey", v, 3);
+            CHECK(!hits.empty() && hits.front().cosine_score > .99 && hits.front().content.find("Finch") != std::string::npos,
+                  "Live app must persist semantic turn vectors");
+        }
+    }
+    app::YaverApp reopened(opts);
+    CHECK(reopened.init(), "Memory-only fixture must reopen");
+    CHECK(reopened.process_input("What's my name?") == "You asked me to call you İpek.",
+          "Name recall after restart");
+    CHECK(reopened.process_input("What is my current project?") == "You told me you were working on Finch.",
+          "Project recall after restart");
+    CHECK(reopened.engine().dynamic_ml().bandit().total_updates() == 0,
+          "Direct lookup must not invent model feedback");
+}
+
 void test_synthetic_model_prompt_e2e(const std::string& tmp_root) {
     const fs::path model_dir = fs::path(tmp_root) / "models";
     const fs::path loras_dir = model_dir / "loras";
@@ -620,6 +655,7 @@ int main() {
     test_cli_parse();
     test_self_check((tmp_root / "data_self").string());
     test_continuous_persistence_and_commands((tmp_root / "data_persist").string());
+    test_personal_recall((tmp_root / "personal").string());
     test_synthetic_model_prompt_e2e(tmp_root.string());
     test_live_followup_kb_popup_and_cpu_modes(tmp_root.string());
 
