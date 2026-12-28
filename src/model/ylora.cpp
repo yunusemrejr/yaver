@@ -624,26 +624,29 @@ void DynamicLoraBank::apply_delta_view_batch(const ActiveLoraView& view, uint32_
                                          tl_mid_q8.data() + static_cast<size_t>(b) * nb_r,
                                          padded_rank);
             }
+            // Resolve TLS on the caller. Workers have their own (empty) scratch.
             const auto* b_blocks = static_cast<const BlockQ8_0*>(B.data);
-            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
+            ComputePool::global().parallel_for(out_dim, eff_threads,
+                [&, mid = tl_mid_q8.data()](int o_begin, int o_end) noexcept {
                 for (int o = o_begin; o < o_end; ++o) {
                     const BlockQ8_0* b_row = b_blocks + static_cast<size_t>(o) * nb_r;
                     for (int b = 0; b < batch_size; ++b) {
                         y_batch[static_cast<size_t>(b) * out_dim + o] +=
                             eff_scale * quant::vec_dot_q8_0_q8_0(
-                                            b_row, tl_mid_q8.data() + static_cast<size_t>(b) * nb_r, padded_rank);
+                                            b_row, mid + static_cast<size_t>(b) * nb_r, padded_rank);
                     }
                 }
             });
         } else if (B.dtype == static_cast<uint32_t>(YvrDType::F32)) {
             const auto* b_f32 = static_cast<const float*>(B.data);
-            ComputePool::global().parallel_for(out_dim, eff_threads, [&](int o_begin, int o_end) noexcept {
+            ComputePool::global().parallel_for(out_dim, eff_threads,
+                [&, mid = tl_mid.data()](int o_begin, int o_end) noexcept {
                 for (int o = o_begin; o < o_end; ++o) {
                     const float* b_row = b_f32 + static_cast<size_t>(o) * rank;
                     for (int b = 0; b < batch_size; ++b) {
                         y_batch[static_cast<size_t>(b) * out_dim + o] +=
                             eff_scale * quant::vec_dot_f32_avx2(
-                                            b_row, tl_mid.data() + static_cast<size_t>(b) * padded_rank,
+                                            b_row, mid + static_cast<size_t>(b) * padded_rank,
                                             static_cast<int>(rank));
                     }
                 }

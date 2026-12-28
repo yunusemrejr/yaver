@@ -107,7 +107,7 @@ struct GenerateRequest {
     SamplingParams sampling;
     // Return false from callback to abort streaming generation cleanly.
     std::function<bool(std::string_view utf8_chunk, int32_t token_id)> on_token;
-    // Optional cooperative abort check polled before prefill, between prefill chunks, and during decode.
+    // Optional cooperative abort check polled before prefill, between prefill layers, and during decode.
     std::function<bool()> should_abort;
 };
 
@@ -163,8 +163,18 @@ public:
         return cpu_mode_.load(std::memory_order_acquire);
     }
 
-    KvRingSnapshot snapshot_kv() const { return kv_ring_.snapshot_metadata(); }
-    bool rollback_kv(const KvRingSnapshot& snap) { return kv_ring_.rollback_to(snap); }
+    class GenerationCheckpoint {
+        friend class YaverModelEngine;
+        ContinuousKvRing::Checkpoint kv;
+        std::vector<int32_t> recent;
+        std::vector<float> pooled, accum;
+        uint64_t pooled_count = 0;
+        float loop_ema = 0;
+        EngineTelemetry telemetry;
+        std::vector<LoraStatus> adapters;
+    };
+    GenerationCheckpoint snapshot_kv() const;
+    bool rollback_kv(const GenerationCheckpoint& checkpoint);
 
     bool push_token_no_logits(int32_t token_id, int loop_depth = 1);
 

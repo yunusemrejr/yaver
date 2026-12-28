@@ -2029,7 +2029,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             break;
         }
 
-        const KvRingSnapshot pre_hop_snap = engine_.snapshot_kv();
+        const auto pre_hop_snap = engine_.snapshot_kv();
         engine_.set_cpu_mode(cpu_mode_.load(std::memory_order_acquire));
 
         // Prepare live streaming assistant card
@@ -2129,9 +2129,8 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             if (merged_fu.empty()) return false;
 
             if (is_stop_command(merged_fu)) {
-                if (has_unclosed_tool_call(partial_text)) {
-                    (void)engine_.rollback_kv(pre_hop_snap);
-                }
+                engine_.rollback_kv(pre_hop_snap);
+                capture_engine_telemetry();
                 tts_.stop_speaking();
                 tts_.reset_parser_state();
                 aborted = true;
@@ -2166,6 +2165,7 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             bool rolled_back = false;
             if (gr.prefill_aborted || has_unclosed_tool_call(partial_text)) {
                 rolled_back = engine_.rollback_kv(pre_hop_snap);
+                capture_engine_telemetry();
             }
             tts_.stop_speaking();
             tts_.reset_parser_state();
@@ -2219,7 +2219,11 @@ std::string YaverApp::run_agent_turn(std::string_view user_text) {
             (last_loop_depth >= 2) ? tui::MascotState::LOOPING_L2 : tui::MascotState::IDLE;
         refresh_telemetry(post_mascot);
 
-        if (aborted) break;
+        if (aborted) {
+            engine_.rollback_kv(pre_hop_snap);
+            capture_engine_telemetry();
+            break;
+        }
 
         // Parse and execute any <tool_call>...</tool_call> requests
         std::vector<std::string> parse_errs;

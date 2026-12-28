@@ -442,6 +442,31 @@ EngineInspectInfo YaverModelEngine::inspect() const {
     return info;
 }
 
+YaverModelEngine::GenerationCheckpoint YaverModelEngine::snapshot_kv() const {
+    GenerationCheckpoint c;
+    c.kv = kv_ring_.checkpoint();
+    c.recent = recent_tokens_;
+    c.pooled = pooled_hidden_;
+    c.accum = pooled_accum_;
+    c.pooled_count = pooled_count_;
+    c.loop_ema = recent_loop_ema_;
+    c.telemetry = telemetry_;
+    c.adapters = loras_.snapshot();
+    return c;
+}
+
+bool YaverModelEngine::rollback_kv(const GenerationCheckpoint& c) {
+    if (!kv_ring_.restore(c.kv)) return false;
+    recent_tokens_ = c.recent;
+    pooled_hidden_ = c.pooled;
+    pooled_accum_ = c.accum;
+    pooled_count_ = c.pooled_count;
+    recent_loop_ema_ = c.loop_ema;
+    telemetry_ = c.telemetry;
+    for (const auto& a : c.adapters) loras_.set_weight(a.name, a.auto_weight);
+    return true;
+}
+
 void YaverModelEngine::reset_context() noexcept {
     kv_ring_.clear();
     std::fill(pooled_hidden_.begin(), pooled_hidden_.end(), 0.0f);
@@ -833,13 +858,11 @@ const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* to
                                                                bool* aborted_out) {
     if (aborted_out) *aborted_out = false;
     if (state_ != EngineState::READY || !token_ids || batch_size <= 0) return nullptr;
-    if (batch_size == 1) {
-        if (should_abort && *should_abort && (*should_abort)()) {
-            if (aborted_out) *aborted_out = true;
-            return nullptr;
-        }
-        return forward_token_with_loras(token_ids[0], loop_depth, compute_last_logits, active_loras);
-    }
+    auto cancelled = [&]() {
+        if (!should_abort || !*should_abort || !(*should_abort)()) return false;
+        if (aborted_out) *aborted_out = true;
+        return true;
+    };
 
     ComputePool::BurstGuard burst(ComputePool::global());
 
@@ -847,13 +870,10 @@ const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* to
     const float* last_logits = nullptr;
     int offset = 0;
     while (offset < batch_size) {
-        if (should_abort && *should_abort && (*should_abort)()) {
-            if (aborted_out) *aborted_out = true;
-            return nullptr;
-        }
+        if (cancelled()) return nullptr;
         const int chunk = std::min(kPrefillBatchSize, batch_size - offset);
         const bool is_final_chunk = (offset + chunk == batch_size);
-        if (chunk == 1) {
+        if (chunk == 1 && !should_abort) {
             last_logits = forward_token_with_loras(token_ids[offset], loop_depth,
                                                    compute_last_logits && is_final_chunk, active_loras);
             offset += 1;
@@ -892,6 +912,7 @@ const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* to
                 }
                 for (uint32_t jl = header_.loop_start_layer; jl < header_.loop_end_layer; ++jl) {
                     run_layer_batch(jl, 0u, pos_start, chunk, active_loras);
+                    if (cancelled()) return nullptr;
                 }
 
                 if (eff_T == 2) {
@@ -918,6 +939,7 @@ const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* to
 
                     for (uint32_t jl = header_.loop_start_layer; jl < header_.loop_end_layer; ++jl) {
                         run_layer_batch(jl, 1u, pos_start, chunk, active_loras);
+                        if (cancelled()) return nullptr;
                     }
 
                     for (int b = 0; b < chunk; ++b) {
@@ -933,6 +955,7 @@ const float* YaverModelEngine::forward_tokens_batch_with_loras(const int32_t* to
                 continue;
             }
             run_layer_batch(l, 0u, pos_start, chunk, active_loras);
+            if (cancelled()) return nullptr;
             ++l;
         }
 
@@ -1083,14 +1106,14 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
         }
     }
 
+    const auto prefill_start = snapshot_kv();
+
     // 1. Reset prefill pooled hidden accumulator for this turn (KV ring persists!)
     std::fill(pooled_accum_.begin(), pooled_accum_.end(), 0.0f);
     pooled_count_ = 0;
 
     // 2. Batched Prefill (lazy L1 prefill on short/eco prompts; sync_slot_from_zero handles L1->L2 escalation)
     const std::string_view signal_text = !req.user_text.empty() ? req.user_text : req.prompt_text;
-    const KvRingSnapshot pre_pf_snap = kv_ring_.snapshot_metadata();
-    const size_t pre_pf_recent_len = recent_tokens_.size();
     const auto t_pf0 = std::chrono::steady_clock::now();
     const bool prefill_l2 = loop_core_.valid() &&
                             req.sampling.force_loop_depth != 1 &&
@@ -1103,11 +1126,8 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
     const float* logits = forward_tokens_batch_with_loras(
         prompt.data(), static_cast<int>(prompt.size()), pf_depth, true, prefill_loras,
         req.should_abort ? &req.should_abort : nullptr, &prefill_aborted);
-    if (prefill_aborted) {
-        (void)kv_ring_.rollback_to(pre_pf_snap);
-        if (recent_tokens_.size() > pre_pf_recent_len) {
-            recent_tokens_.resize(pre_pf_recent_len);
-        }
+    if (prefill_aborted || (req.should_abort && req.should_abort())) {
+        rollback_kv(prefill_start);
         res.aborted = true;
         res.prefill_aborted = true;
         telemetry_.state = state_;
@@ -1213,9 +1233,9 @@ GenerateResult YaverModelEngine::generate(const GenerateRequest& req) {
             break;
         }
 
-        if (step + 1 < req.sampling.max_new_tokens) {
-            logits = forward_token_with_loras(next_id, loop_depth, true, decode_loras);
-        }
+        // The last visible token belongs to the next turn's context, even at the cap.
+        logits = forward_token_with_loras(next_id, loop_depth,
+                                          step + 1 < req.sampling.max_new_tokens, decode_loras);
     }
 
     const std::string tail = utf8.flush();

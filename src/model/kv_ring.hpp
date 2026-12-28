@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,7 @@ struct KvSlotMeta {
 };
 
 struct KvRingSnapshot {
+    uint64_t lineage = 0;
     uint32_t num_layers = 0;
     uint32_t sink_capacity = 0;
     uint32_t ring_capacity = 0;
@@ -41,9 +43,31 @@ struct KvRingSnapshot {
 // - Stores PRE-RoPE K and raw V for RoPE layers, and direct K/V for NoPE layers.
 // - Separate per-step KV slots (0 and 1) for looped layers [loop_start, loop_end).
 class ContinuousKvRing {
+    static constexpr uint32_t kPageTokens = 16;
+    struct Page {
+        explicit Page(size_t dim) : data(2 * kPageTokens * dim) {}
+        std::vector<uint16_t> data; // F16 keys followed by values
+        int64_t pos[kPageTokens]{};
+    };
+    struct SlotBuffer {
+        KvSlotMeta meta;
+        std::vector<std::shared_ptr<Page>> pages;
+    };
+
 public:
+    // In-process checkpoints retain the original pages across ring overwrites.
+    // Only a page being written after a checkpoint or loop sync is copied.
+    class Checkpoint {
+        friend class ContinuousKvRing;
+        uint64_t generation = 0;
+        int64_t next_pos = 0;
+        std::vector<SlotBuffer> slots;
+    };
+    Checkpoint checkpoint() const;
+    bool restore(const Checkpoint& checkpoint);
+
     bool init(const KvRingConfig& cfg);
-    void clear() noexcept; // resets lengths & cursors without freeing memory
+    void clear() noexcept; // release pages, retain the bounded page tables
 
     bool is_initialized() const noexcept { return initialized_; }
     bool is_rope_layer(uint32_t layer) const noexcept;
@@ -95,12 +119,8 @@ public:
     size_t memory_bytes() const noexcept;
 
 private:
-    struct SlotBuffer {
-        KvSlotMeta meta;
-        std::vector<uint16_t> k;   // F16 storage: total_cap * kv_dim (50% RAM vs F32)
-        std::vector<uint16_t> v;   // F16 storage: total_cap * kv_dim
-        std::vector<int64_t> pos;  // total_cap
-    };
+    uint64_t lineage_ = 0;
+    uint64_t generation_ = 0;
 
     const SlotBuffer* get_slot(uint32_t layer, uint32_t step_slot) const noexcept;
     SlotBuffer* get_slot_mut(uint32_t layer, uint32_t step_slot) noexcept;

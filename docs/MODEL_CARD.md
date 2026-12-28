@@ -95,7 +95,7 @@ At inference time, `T = 2` is engaged when `LoopControllerEngine` exceeds thresh
   - For ring entries (`idx >= sink_len`): `eff_pos = sink_len + (logical_pos - oldest_ring_pos)`.
   - For query at `q_logical_pos`: `eff_q_pos = sink_len + (q_logical_pos - oldest_ring_pos)` (when `ring_len > 0`).
   - Evicting old ring entries shifts the reference origin uniformly, preserving pairwise relative distances between active keys and queries.
-- **Persistence:** Compact `YKVMETA1` metadata snapshot/restore records `next_logical_pos` and per-slot `sink_len`, `ring_len`, `ring_head`, `evicted_count`, and `total_pushed`.
+- **Interruption and recovery.** Each live turn holds a copy-on-write checkpoint of 16-token F16 pages, repetition history, pooled hidden state and routing weights. A stopped prefill can restore overwritten rows even after a full ring wrap. The optional `YKVMETA2` cursor stores counters and a cache lineage only. It works with the same live, unevicted prefix and rejects stale or legacy cursors. Jarvis memory provides continuity across process restarts.
 
 ---
 

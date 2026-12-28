@@ -318,7 +318,7 @@ bool write_synthetic_yvr(const std::string& path, uint32_t vocab = 288, uint32_t
 
 bool write_synthetic_ylora(const std::string& path, const std::string& name, uint32_t rank,
                            float alpha, uint32_t layers, uint32_t h, uint32_t ffn,
-                           uint32_t q_dim, uint32_t kv_dim, uint32_t seed) {
+                           uint32_t q_dim, uint32_t kv_dim, uint32_t seed, bool float_b = false) {
     std::mt19937 rng(seed);
     struct ProjSpec { const char* name; uint32_t out_d; uint32_t in_d; };
     const ProjSpec specs[] = {
@@ -339,8 +339,8 @@ bool write_synthetic_ylora(const std::string& path, const std::string& name, uin
             auto B = rand_vec(static_cast<size_t>(sp.out_d) * rank, 0.15f, rng);
             tensors.push_back({base + ".A", YvrDType::Q8_0, {rank, sp.in_d},
                                make_q8_bytes(A, static_cast<int>(sp.in_d))});
-            tensors.push_back({base + ".B", YvrDType::Q8_0, {sp.out_d, rank},
-                               make_q8_bytes_padded(B, static_cast<int>(sp.out_d), static_cast<int>(rank))});
+            tensors.push_back({base + ".B", float_b ? YvrDType::F32 : YvrDType::Q8_0, {sp.out_d, rank},
+                               float_b ? make_f32_bytes(B) : make_q8_bytes_padded(B, sp.out_d, rank)});
         }
     }
 
@@ -496,6 +496,81 @@ void test_engine_kv_lora_ml() {
         CHECK(missing.inspect().state == EngineState::MODEL_MISSING, "inspect() must report MODEL_MISSING");
     }
 
+    {
+        ContinuousKvRing ring;
+        KvRingConfig config;
+        config.num_layers = config.num_kv_heads = config.loop_end_layer = 1;
+        config.head_dim = 32;
+        config.sink_tokens = 3;
+        config.ring_capacity = 37;
+        CHECK(ring.init(config), "Paged KV initialization");
+        std::vector<float> data(32);
+        for (int i = 0; i < 35; ++i) {
+            data.front() = static_cast<float>(i);
+            ring.append(0, 0, i, data.data(), data.data());
+            ring.advance_logical_pos();
+        }
+        const auto payload = ring.memory_bytes();
+        ring.sync_slot_from_zero(0, 1);
+        CHECK(payload > 0 && ring.memory_bytes() == payload, "Loop sync should share pages");
+        const auto saved = ring.checkpoint();
+        for (int i = 35; i < 108; ++i) {
+            data.front() = static_cast<float>(i);
+            ring.append(0, 0, i, data.data(), data.data());
+            ring.advance_logical_pos();
+        }
+        const float *k, *v;
+        int64_t pos;
+        int eff;
+        CHECK(ring.get_entry(0, 1, 3, k, v, pos, eff) && pos == 3 && k[0] == 3 && v[0] == 3,
+              "Wrapped writes leaked into the shared loop slot");
+        CHECK(ring.restore(saved) && ring.next_logical_pos() == 35, "Lost paged checkpoint");
+        for (int i = 0; i < 35; ++i) {
+            CHECK(ring.get_entry(0, 0, i, k, v, pos, eff) && pos == i && k[0] == i && v[0] == i,
+                  "Multi-wrap checkpoint restored the wrong row");
+        }
+        const auto metadata = ring.snapshot_metadata();
+        ring.clear();
+        CHECK(!ring.restore(saved) && !ring.restore_metadata(metadata) && !ring.memory_bytes(),
+              "Reset must invalidate old checkpoints and metadata without payloads");
+        for (int i = 0; i < 35; ++i) {
+            ring.append(0, 0, i, data.data(), data.data());
+            ring.advance_logical_pos();
+        }
+        ring.sync_slot_from_zero(0, 1);
+        CHECK(!ring.restore_metadata(metadata), "Identical counters cannot identify a different history");
+        const auto prefix = ring.snapshot_metadata();
+        ring.append(0, 0, 35, data.data(), data.data());
+        ring.advance_logical_pos();
+        const auto branch = ring.snapshot_metadata();
+        CHECK(ring.rollback_to(prefix), "A live, unevicted prefix should be restorable");
+        data.front() = -1;
+        ring.append(0, 0, 35, data.data(), data.data());
+        ring.advance_logical_pos();
+        CHECK(!ring.rollback_to(branch), "A divergent branch cannot reuse a metadata cursor");
+    }
+
+    // Exercise real worker slices. The small backbone below never reaches
+    // the 256-row parallel LoRA threshold.
+    for (bool float_b : {false, true}) {
+        const std::string path = base_dir + (float_b ? "/wide-float.ylora" : "/wide.ylora");
+        CHECK(write_synthetic_ylora(path, "wide", 16, 32, 1, 64, 512, 64, 32, 17, float_b),
+              "Could not build wide adapter");
+        DynamicLoraBank bank;
+        CHECK(bank.load_adapter(path) && bank.set_override("wide", 1), "Wide adapter unavailable");
+        const auto view = bank.prepare_active_view();
+        std::mt19937 rng(32);
+        const auto inputs = rand_vec(3 * 64, 1, rng);
+        std::vector<BlockQ8_0> q(6);
+        quant::quantize_row_q8_0(inputs.data(), q.data(), 192);
+        std::vector<float> serial(3 * 512), parallel(3 * 512);
+        bank.apply_delta_view_batch(view, 0, LoraProjId::GATE, q.data(), inputs.data(),
+                                    3, 64, serial.data(), 512, 1);
+        bank.apply_delta_view_batch(view, 0, LoraProjId::GATE, q.data(), inputs.data(),
+                                    3, 64, parallel.data(), 512, 3);
+        CHECK(serial == parallel && serial.back() != 0, "Parallel adapter rows differ from serial");
+    }
+
     // 2. Write synthetic .yvr + 2 .ylora files (rank=16 padded Q8_0 AND rank=32 exact Q8_0)
     CHECK(write_synthetic_yvr(model_path), "Failed to write synthetic .yvr");
     CHECK(write_synthetic_ylora(loras_dir + "/tools.ylora", "tools", 16, 32.0f, 4, 64, 128, 64, 32, 11),
@@ -516,6 +591,7 @@ void test_engine_kv_lora_ml() {
     const auto info = engine.inspect();
     CHECK(info.state == EngineState::READY, "Engine state must be READY");
     CHECK(info.has_loop_core && info.has_neural_engines && info.has_tokenizer, "Expected all sections loaded");
+    CHECK(info.kv_memory_bytes == 0, "An empty engine must not allocate KV payloads");
     CHECK(info.loaded_loras == 2, "Expected 2 auto-loaded .ylora adapters");
 
     // 3. T=1 vs T=2 looped passes: finite logits & distinct outputs
@@ -594,6 +670,48 @@ void test_engine_kv_lora_ml() {
     const std::string kv_meta_path = base_dir + "/kv_meta.bin";
     CHECK(engine.kv_ring().save_metadata(kv_meta_path), "KV metadata save failed");
     CHECK(engine.kv_ring().load_metadata(kv_meta_path), "KV metadata load failed");
+
+    // A cancelled prefill must be invisible even when it crosses an eviction
+    // boundary, upgrades to depth 2 and rotates the repetition history.
+    {
+        const auto checkpoint = engine.snapshot_kv();
+        const auto pooled = engine.pooled_hidden();
+        const auto cursor = engine.kv_ring().next_logical_pos();
+        GenerateRequest cancelled;
+        cancelled.prompt_tokens.assign(560, 80);
+        cancelled.sampling.force_loop_depth = 2;
+        cancelled.should_abort = [&] { return engine.kv_ring().next_logical_pos() >= cursor + 496; };
+        const auto result = engine.generate(cancelled);
+        CHECK(result.prefill_aborted && result.aborted, "Expected mid-prefill cancellation");
+        CHECK(engine.kv_ring().next_logical_pos() == cursor, "Cancelled prefill advanced cursor");
+        CHECK(engine.pooled_hidden() == pooled, "Cancelled prefill changed pooled state");
+        const auto* next = engine.forward_token(71, 2, true);
+        std::vector<float> actual(next, next + engine.header().vocab_size);
+        CHECK(engine.rollback_kv(checkpoint), "Checkpoint should survive overwritten slots");
+        engine.reset_context();
+        for (int i = 0; i < 40; ++i) engine.forward_token(32 + (i % 64), (i % 2 == 0) ? 2 : 1, false);
+        const auto* expected = engine.forward_token(71, 2, true);
+        CHECK(std::equal(actual.begin(), actual.end(), expected), "Rollback changed continuation logits");
+    }
+
+    {
+        const auto cursor = engine.kv_ring().next_logical_pos();
+        bool partial = false;
+        GenerateRequest early;
+        early.prompt_tokens.assign(16, 71);
+        early.should_abort = [&] {
+            partial = engine.kv_ring().total_pushed(0, 0) > static_cast<uint64_t>(cursor) &&
+                      engine.kv_ring().total_pushed(3, 0) == static_cast<uint64_t>(cursor);
+            return partial;
+        };
+        const auto interrupted = engine.generate(early);
+        CHECK(partial && interrupted.prefill_aborted && engine.kv_ring().next_logical_pos() == cursor,
+              "Stop must take effect within the first prefill chunk");
+        for (unsigned layer = 0; layer < engine.header().num_layers; ++layer) {
+            CHECK(engine.kv_ring().total_pushed(layer, 0) == static_cast<uint64_t>(cursor),
+                  "Partial layer left in cache after interrupt");
+        }
+    }
 
     // 6. Neural Engines output ranges (aligned with TELEMETRY_FEATURE_SPEC v1)
     TelemetryContext tctx;
@@ -698,7 +816,11 @@ void test_engine_kv_lora_ml() {
         ++callbacks;
         return true;
     };
+    const auto before_generation = engine.kv_ring().next_logical_pos();
     const auto gres = engine.generate(greq);
+    CHECK(engine.kv_ring().next_logical_pos() == before_generation + gres.telemetry.prefill_tokens +
+          static_cast<int64_t>(gres.generated_tokens.size()) + gres.stopped_on_eos,
+          "Last emitted token missing from continuous context");
     CHECK(gres.telemetry.tokens_generated <= 6, "Generated more than max_new_tokens");
     CHECK(callbacks == gres.generated_tokens.size() || callbacks == gres.generated_tokens.size() + 1,
           "Streaming callback count mismatch");

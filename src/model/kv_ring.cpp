@@ -3,6 +3,8 @@
 #include "model/quant_avx2.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -10,7 +12,15 @@
 namespace yaver {
 namespace {
 
-inline constexpr char KV_META_MAGIC[8] = {'Y', 'K', 'V', 'M', 'E', 'T', 'A', '1'};
+inline constexpr char KV_META_MAGIC[8] = {'Y', 'K', 'V', 'M', 'E', 'T', 'A', '2'};
+
+// Metadata alone only identifies a prefix of a still-live cache. A reset,
+// branch change or loop-slot replacement invalidates all older cursors.
+uint64_t new_lineage() noexcept {
+    static std::atomic<uint64_t> id{static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count())};
+    return id.fetch_add(1, std::memory_order_relaxed);
+}
 
 } // namespace
 
@@ -21,7 +31,7 @@ bool ContinuousKvRing::init(const KvRingConfig& cfg) {
     layer_slot_count_.clear();
     next_logical_pos_ = 0;
 
-    if (cfg.num_layers == 0 || cfg.num_kv_heads == 0 || cfg.head_dim == 0 || cfg.ring_capacity == 0) {
+    if (cfg.num_layers == 0 || cfg.num_layers > 64 || cfg.max_loop_steps > 64 || cfg.num_kv_heads == 0 || cfg.head_dim == 0 || cfg.ring_capacity == 0) {
         return false;
     }
     const uint64_t kv_dim64 = static_cast<uint64_t>(cfg.num_kv_heads) * cfg.head_dim;
@@ -52,13 +62,10 @@ bool ContinuousKvRing::init(const KvRingConfig& cfg) {
         total_slots += cnt;
     }
 
-    const size_t vec_elems = static_cast<size_t>(total_cap_) * kv_dim_;
+    generation_ = lineage_ = new_lineage();
     slots_.resize(total_slots);
     for (auto& s : slots_) {
-        s.meta = KvSlotMeta{};
-        s.k.assign(vec_elems, 0u);
-        s.v.assign(vec_elems, 0u);
-        s.pos.assign(total_cap_, 0);
+        s.pages.resize((total_cap_ + kPageTokens - 1) / kPageTokens);
     }
 
     initialized_ = true;
@@ -67,8 +74,10 @@ bool ContinuousKvRing::init(const KvRingConfig& cfg) {
 
 void ContinuousKvRing::clear() noexcept {
     next_logical_pos_ = 0;
+    generation_ = lineage_ = new_lineage();
     for (auto& s : slots_) {
         s.meta = KvSlotMeta{};
+        for (auto& page : s.pages) page.reset();
     }
 }
 
@@ -122,10 +131,14 @@ void ContinuousKvRing::append(uint32_t layer, uint32_t step_slot, int64_t logica
     }
     ++s->meta.total_pushed;
 
-    const size_t off = static_cast<size_t>(phys) * kv_dim_;
-    quant::f32_to_f16_avx2(k_raw, s->k.data() + off, static_cast<int>(kv_dim_));
-    quant::f32_to_f16_avx2(v_raw, s->v.data() + off, static_cast<int>(kv_dim_));
-    s->pos[phys] = logical_pos;
+    auto& page = s->pages[phys / kPageTokens];
+    if (!page) page = std::make_shared<Page>(kv_dim_);
+    else if (page.use_count() > 1) page = std::make_shared<Page>(*page);
+    const uint32_t row = phys % kPageTokens;
+    auto* key = page->data.data() + static_cast<size_t>(row) * kv_dim_;
+    quant::f32_to_f16_avx2(k_raw, key, static_cast<int>(kv_dim_));
+    quant::f32_to_f16_avx2(v_raw, key + kPageTokens * kv_dim_, static_cast<int>(kv_dim_));
+    page->pos[row] = logical_pos;
 }
 
 uint32_t ContinuousKvRing::active_len(uint32_t layer, uint32_t step_slot) const noexcept {
@@ -165,7 +178,8 @@ uint32_t ContinuousKvRing::physical_index(const SlotBuffer& s, uint32_t logical_
 int64_t ContinuousKvRing::oldest_ring_pos(const SlotBuffer& s) const noexcept {
     if (s.meta.ring_len == 0) return 0;
     const uint32_t oldest = (s.meta.ring_head + cfg_.ring_capacity - s.meta.ring_len) % cfg_.ring_capacity;
-    return s.pos[cfg_.sink_tokens + oldest];
+    const uint32_t phys = cfg_.sink_tokens + oldest;
+    return s.pages[phys / kPageTokens]->pos[phys % kPageTokens];
 }
 
 bool ContinuousKvRing::get_entry_f16(uint32_t layer, uint32_t step_slot, uint32_t idx,
@@ -177,10 +191,11 @@ bool ContinuousKvRing::get_entry_f16(uint32_t layer, uint32_t step_slot, uint32_
     if (idx >= total) return false;
 
     const uint32_t phys = physical_index(*s, idx);
-    const size_t off = static_cast<size_t>(phys) * kv_dim_;
-    k_out = s->k.data() + off;
-    v_out = s->v.data() + off;
-    logical_pos_out = s->pos[phys];
+    const Page& page = *s->pages[phys / kPageTokens];
+    const uint32_t row = phys % kPageTokens;
+    k_out = page.data.data() + static_cast<size_t>(row) * kv_dim_;
+    v_out = k_out + kPageTokens * kv_dim_;
+    logical_pos_out = page.pos[row];
 
     if (idx < s->meta.sink_len) {
         // Attention sinks remain anchored at positions [0, sink_len)
@@ -228,6 +243,7 @@ int ContinuousKvRing::effective_query_pos(uint32_t layer, uint32_t step_slot,
 
 KvRingSnapshot ContinuousKvRing::snapshot_metadata() const {
     KvRingSnapshot snap;
+    snap.lineage = lineage_;
     snap.num_layers = cfg_.num_layers;
     snap.sink_capacity = cfg_.sink_tokens;
     snap.ring_capacity = cfg_.ring_capacity;
@@ -239,32 +255,31 @@ KvRingSnapshot ContinuousKvRing::snapshot_metadata() const {
     return snap;
 }
 
-bool ContinuousKvRing::restore_metadata(const KvRingSnapshot& snap) {
-    if (!initialized_) return false;
-    if (snap.num_layers != cfg_.num_layers ||
-        snap.sink_capacity != cfg_.sink_tokens ||
-        snap.ring_capacity != cfg_.ring_capacity ||
-        snap.slots.size() != slots_.size()) {
-        return false;
-    }
-    if (snap.next_logical_pos < 0) return false;
-    for (const auto& m : snap.slots) {
-        if (m.sink_len > cfg_.sink_tokens ||
-            m.ring_len > cfg_.ring_capacity ||
-            m.ring_head >= cfg_.ring_capacity) {
-            return false;
-        }
-    }
-    next_logical_pos_ = snap.next_logical_pos;
-    for (size_t i = 0; i < slots_.size(); ++i) {
-        slots_[i].meta = snap.slots[i];
-    }
+ContinuousKvRing::Checkpoint ContinuousKvRing::checkpoint() const {
+    Checkpoint c;
+    c.generation = generation_;
+    c.next_pos = next_logical_pos_;
+    c.slots = slots_;
+    return c;
+}
+
+bool ContinuousKvRing::restore(const Checkpoint& c) {
+    if (!initialized_ || c.generation != generation_ ||
+        c.slots.size() != slots_.size()) return false;
+    lineage_ = new_lineage();
+    slots_ = c.slots;
+    next_logical_pos_ = c.next_pos;
     return true;
+}
+
+bool ContinuousKvRing::restore_metadata(const KvRingSnapshot& snap) {
+    // A metadata file has no K/V payload. Never expose missing or overwritten rows.
+    return rollback_to(snap);
 }
 
 bool ContinuousKvRing::rollback_to(const KvRingSnapshot& snap) {
     if (!initialized_) return false;
-    if (snap.num_layers != cfg_.num_layers ||
+    if (snap.lineage != lineage_ || snap.num_layers != cfg_.num_layers ||
         snap.sink_capacity != cfg_.sink_tokens ||
         snap.ring_capacity != cfg_.ring_capacity ||
         snap.slots.size() != slots_.size()) {
@@ -282,9 +297,13 @@ bool ContinuousKvRing::rollback_to(const KvRingSnapshot& snap) {
             return false;
         }
         if (cur.total_pushed < m.total_pushed) return false;
-        if ((cur.total_pushed - m.total_pushed) > cfg_.ring_capacity) return false;
+        const uint64_t sink = std::min<uint64_t>(m.total_pushed, cfg_.sink_tokens);
+        const uint64_t rolling = m.total_pushed - sink;
+        if (m.sink_len != sink || m.ring_len != std::min<uint64_t>(rolling, cfg_.ring_capacity) ||
+            m.ring_head != rolling % cfg_.ring_capacity || m.evicted_count != rolling - m.ring_len) return false;
         if (cur.evicted_count != m.evicted_count) return false;
     }
+    lineage_ = new_lineage();
     next_logical_pos_ = snap.next_logical_pos;
     for (size_t i = 0; i < slots_.size(); ++i) {
         slots_[i].meta = snap.slots[i];
@@ -297,16 +316,8 @@ void ContinuousKvRing::sync_slot_from_zero(uint32_t layer, uint32_t dst_slot) {
     if (dst_slot >= layer_slot_count_[layer]) return;
     const SlotBuffer& src = slots_[layer_slot_offset_[layer]];
     SlotBuffer& dst = slots_[layer_slot_offset_[layer] + dst_slot];
-    dst.meta = src.meta;
-    if (!src.k.empty() && dst.k.size() == src.k.size()) {
-        std::memcpy(dst.k.data(), src.k.data(), src.k.size() * sizeof(uint16_t));
-    }
-    if (!src.v.empty() && dst.v.size() == src.v.size()) {
-        std::memcpy(dst.v.data(), src.v.data(), src.v.size() * sizeof(uint16_t));
-    }
-    if (!src.pos.empty() && dst.pos.size() == src.pos.size()) {
-        std::memcpy(dst.pos.data(), src.pos.data(), src.pos.size() * sizeof(int64_t));
-    }
+    lineage_ = new_lineage();
+    dst = src;
 }
 
 bool ContinuousKvRing::save_metadata(const std::string& path) const {
@@ -318,6 +329,7 @@ bool ContinuousKvRing::save_metadata(const std::string& path) const {
     const KvRingSnapshot snap = snapshot_metadata();
     const uint32_t slot_count = static_cast<uint32_t>(snap.slots.size());
     out.write(KV_META_MAGIC, sizeof(KV_META_MAGIC));
+    out.write(reinterpret_cast<const char*>(&snap.lineage), sizeof(snap.lineage));
     out.write(reinterpret_cast<const char*>(&snap.num_layers), sizeof(uint32_t));
     out.write(reinterpret_cast<const char*>(&snap.sink_capacity), sizeof(uint32_t));
     out.write(reinterpret_cast<const char*>(&snap.ring_capacity), sizeof(uint32_t));
@@ -344,6 +356,7 @@ bool ContinuousKvRing::load_metadata(const std::string& path) {
 
     KvRingSnapshot snap;
     uint32_t slot_count = 0;
+    in.read(reinterpret_cast<char*>(&snap.lineage), sizeof(snap.lineage));
     in.read(reinterpret_cast<char*>(&snap.num_layers), sizeof(uint32_t));
     in.read(reinterpret_cast<char*>(&snap.sink_capacity), sizeof(uint32_t));
     in.read(reinterpret_cast<char*>(&snap.ring_capacity), sizeof(uint32_t));
@@ -362,10 +375,23 @@ bool ContinuousKvRing::load_metadata(const std::string& path) {
 
 size_t ContinuousKvRing::memory_bytes() const noexcept {
     size_t total = 0;
-    for (const auto& s : slots_) {
-        total += s.k.size() * sizeof(uint16_t);
-        total += s.v.size() * sizeof(uint16_t);
-        total += s.pos.size() * sizeof(int64_t);
+    // The same physical page can back several loop slots. Each is counted once.
+    for (uint32_t layer = 0; layer < cfg_.num_layers && initialized_; ++layer) {
+        const auto offset = layer_slot_offset_[layer];
+        for (uint32_t slot = 0; slot < layer_slot_count_[layer]; ++slot) {
+            const auto& pages = slots_[offset + slot].pages;
+            for (size_t i = 0; i < pages.size(); ++i) {
+                if (!pages[i]) continue;
+                bool shared = false;
+                for (uint32_t prev = 0; prev < slot; ++prev) {
+                    if (slots_[offset + prev].pages[i] == pages[i]) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if (!shared) total += pages[i]->data.size() * sizeof(uint16_t) + sizeof(Page::pos);
+            }
+        }
     }
     return total;
 }
