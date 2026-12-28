@@ -1152,7 +1152,30 @@ std::vector<UnifiedKnowledgeHit> YunLiveBridge::query_yunwiki_cli(
         h.id = item.get_string("ref", item.get_string("slug"));
         h.title = item.get_string("title", h.id);
         h.category = item.get_string("category", "wiki");
-        h.snippet = collapse_ws(item.get_string("snippet", item.get_string("summary")), snippet_chars);
+        std::string best_snippet = item.get_string("snippet", item.get_string("summary"));
+        std::string best_ref = h.id;
+        std::string best_heading;
+        if (const json::Value& secs = item.at("sections"); secs.is_array() && !secs.as_array().empty()) {
+            double best_sec_score = -1.0;
+            for (const auto& sec : secs.as_array()) {
+                if (!sec.is_object()) continue;
+                const std::string ssnip = sec.get_string("snippet");
+                if (ssnip.empty()) continue;
+                const double sscore = sec.get_double("score", 0.0);
+                if (best_snippet.empty() || sscore > best_sec_score) {
+                    best_sec_score = sscore;
+                    best_snippet = ssnip;
+                    const std::string sref = sec.get_string("ref");
+                    if (!sref.empty()) best_ref = sref;
+                    best_heading = sec.get_string("heading");
+                }
+            }
+        }
+        if (!best_ref.empty()) h.id = std::move(best_ref);
+        if (!best_heading.empty() && h.title.find(best_heading) == std::string::npos) {
+            h.title += " — " + best_heading;
+        }
+        h.snippet = collapse_ws(best_snippet, snippet_chars);
         h.metadata = use_online ? "live-rag" : "live-local";
         h.raw_score = static_cast<float>(item.get_double("score", 1.0));
         h.is_live = true;
@@ -1257,14 +1280,11 @@ std::vector<UnifiedKnowledgeHit> YunLiveBridge::search(std::string_view query,
                 notes_idx_, YunSource::YUNUSNOTES, "yunusnotes", qtoks, per_src, false, opts.snippet_chars);
         }
         if (opts.include_yuncomponents && allow_src(YunSource::YUNCOMPONENTS_LIVE)) {
-            // Load live ~/.yuncomponents lazily when templates requested or specifically filtered
-            if (opts.templates_only || opts.source_filter == static_cast<int>(YunSource::YUNCOMPONENTS_LIVE) ||
-                components_idx_.loaded) {
-                ensure_components_index_locked();
-                per_source_lists[5] = query_inmem_locked(
-                    components_idx_, YunSource::YUNCOMPONENTS_LIVE, "yuncomponents",
-                    qtoks, per_src, opts.templates_only, opts.snippet_chars);
-            }
+            // Lazily index ~/.yuncomponents/examples/*.json metadata on first query (~180 ms once)
+            ensure_components_index_locked();
+            per_source_lists[5] = query_inmem_locked(
+                components_idx_, YunSource::YUNCOMPONENTS_LIVE, "yuncomponents",
+                qtoks, per_src, opts.templates_only, opts.snippet_chars);
         }
         if (opts.include_yunskills && !opts.templates_only && allow_src(YunSource::YUNSKILLS_LIVE)) {
             // Lazily parse ~/.cache/yunskills/index.json on first relevant query

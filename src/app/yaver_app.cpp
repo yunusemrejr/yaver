@@ -1610,10 +1610,14 @@ std::string YaverApp::cmd_yun(std::string_view arg) {
             << ", zstd=" << (ys.has_zstd_runtime ? "yes" : "no") << ")\n"
             << "  yunusnotes:     " << ys.yunusnotes_docs
             << " docs (" << (ys.has_yunusnotes ? "yes" : "no") << ")\n"
-            << "  yunskills:      " << ys.yunskills_docs
-            << " docs (" << (ys.has_yunskills_live ? "yes" : "no") << ")\n"
-            << "  yuncomponents:  " << ys.yuncomponents_docs
-            << " docs (" << (ys.has_yuncomponents_live ? "yes" : "no") << ")\n"
+            << "  yunskills:      "
+            << (ys.yunskills_docs > 0 ? (std::to_string(ys.yunskills_docs) + " docs")
+                                      : (ys.has_yunskills_live ? "lazy (ready)" : "0 docs"))
+            << " (" << (ys.has_yunskills_live ? "yes" : "no") << ")\n"
+            << "  yuncomponents:  "
+            << (ys.yuncomponents_docs > 0 ? (std::to_string(ys.yuncomponents_docs) + " docs")
+                                          : (ys.has_yuncomponents_live ? "lazy (ready)" : "0 docs"))
+            << " (" << (ys.has_yuncomponents_live ? "yes" : "no") << ")\n"
             << "  yunwiki CLI:    " << (ys.has_yunwiki_cli ? "yes" : "no") << "\n"
             << "  queries:        " << ys.total_queries
             << " (last=" << std::fixed << std::setprecision(1) << ys.last_query_ms << " ms)";
@@ -1627,31 +1631,67 @@ std::string YaverApp::cmd_yun(std::string_view arg) {
         opts.top_k = 8;
 
         auto [tok, tail] = split_first_word(cursor);
-        if (lower_ascii(tok) == "--online") {
-            want_online = true;
-            cursor = tail;
-            std::tie(tok, tail) = split_first_word(cursor);
+        while (!tok.empty()) {
+            const std::string tlo = lower_ascii(tok);
+            if (tlo == "--online") {
+                want_online = true;
+                cursor = tail;
+                std::tie(tok, tail) = split_first_word(cursor);
+                continue;
+            }
+            if (tlo == "--source" || tlo == "-s") {
+                auto [src_tok, rest_tail] = split_first_word(tail);
+                knowledge::YunSource src_filter = knowledge::YunSource::LIBRARY04K;
+                if (!src_tok.empty() && knowledge::parse_yun_source(src_tok, src_filter)) {
+                    opts.source_filter = static_cast<int>(src_filter);
+                    if (src_filter == knowledge::YunSource::YUNWIKI_LIVE) {
+                        opts.include_yunwiki_cli = true;
+                    }
+                    cursor = rest_tail;
+                    std::tie(tok, tail) = split_first_word(cursor);
+                    continue;
+                }
+                break;
+            }
+            if (tlo.rfind("--source=", 0) == 0) {
+                knowledge::YunSource src_filter = knowledge::YunSource::LIBRARY04K;
+                if (knowledge::parse_yun_source(tlo.substr(9), src_filter)) {
+                    opts.source_filter = static_cast<int>(src_filter);
+                    if (src_filter == knowledge::YunSource::YUNWIKI_LIVE) {
+                        opts.include_yunwiki_cli = true;
+                    }
+                    cursor = tail;
+                    std::tie(tok, tail) = split_first_word(cursor);
+                    continue;
+                }
+                break;
+            }
+            if (opts.source_filter < 0) {
+                knowledge::YunSource src_filter = knowledge::YunSource::LIBRARY04K;
+                if (knowledge::parse_yun_source(tok, src_filter)) {
+                    opts.source_filter = static_cast<int>(src_filter);
+                    if (src_filter == knowledge::YunSource::YUNWIKI_LIVE) {
+                        opts.include_yunwiki_cli = true;
+                    }
+                    cursor = tail;
+                    std::tie(tok, tail) = split_first_word(cursor);
+                    continue;
+                }
+            }
+            break;
         }
 
         const bool online_now = connectivity_.is_online();
         opts.is_online = online_now;
         opts.allow_online_cli = want_online && online_now;
-
-        knowledge::YunSource src_filter = knowledge::YunSource::LIBRARY04K;
-        if (!tok.empty() && knowledge::parse_yun_source(tok, src_filter)) {
-            opts.source_filter = static_cast<int>(src_filter);
-            cursor = tail;
-            if (src_filter == knowledge::YunSource::YUNWIKI_LIVE) {
-                opts.include_yunwiki_cli = true;
-            }
-        }
         if (opts.allow_online_cli) {
             opts.include_yunwiki_cli = true;
         }
 
         const std::string query = trim(cursor);
         if (query.empty()) {
-            return "Usage: /yun search [--online] [library04k|yuncontext|yuncontext-card|yunusnotes|yunwiki|yuncomponents|yunskills] <query>";
+            return "Usage: /yun search [--online] [--source <src>|<src>] <query> "
+                   "(sources: library04k|yuncontext|yuncontext-card|yunusnotes|yunwiki|yuncomponents|yunskills)";
         }
 
         const auto hits = yun_bridge_.search(query, opts);

@@ -431,10 +431,31 @@ void test_yun_bridge_readonly_offline_and_cognitive_controller() {
     std::error_code ec;
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp / "notes" / "core");
+    fs::create_directories(tmp / "yuncomp" / "examples");
     {
         std::ofstream nf(tmp / "notes" / "core" / "standing.md");
         nf << "# Standing Offline Rule\nAlways run bounded builds and verify results offline.\n";
     }
+    {
+        std::ofstream cf(tmp / "yuncomp" / "examples" / "kalman-filter.json");
+        cf << R"({"id":"kalman-filter","title":"Kalman RTS Smoother","category":"ML","language":"Python","summary":"Scalar random-walk Kalman filter and Rauch smoother.","keywords":["kalman","smoother"],"body":"def kalman(): pass"})";
+    }
+    const fs::path mock_wiki = tmp / "mock_yunwiki.sh";
+    {
+        std::ofstream wf(mock_wiki);
+        wf << "#!/bin/sh\n"
+              "if [ \"$1\" = \"search\" ]; then\n"
+              "  if [ \"$YUN_RAG\" != \"off\" ]; then exit 2; fi\n"
+              "  printf '%s\\n' '{\"hits\":[{\"slug\":\"bloom-filter\",\"title\":\"Bloom filter\",\"category\":\"computer-science\",\"score\":1.0,\"sections\":[{\"ref\":\"bloom-filter#summary\",\"heading\":\"\",\"score\":0.96,\"snippet\":\"A Bloom filter is a compact probabilistic set.\"},{\"ref\":\"bloom-filter#when-to-use\",\"heading\":\"When to use\",\"score\":1.0,\"snippet\":\"Use a Bloom filter when memory is tight.\"}]}]}'\n"
+              "  exit 0\n"
+              "fi\n"
+              "if [ \"$1\" = \"get\" ]; then\n"
+              "  printf 'Bloom filter section content for %s\\n' \"$2\"\n"
+              "  exit 0\n"
+              "fi\n"
+              "exit 1\n";
+    }
+    fs::permissions(mock_wiki, fs::perms::owner_all, fs::perm_options::replace, ec);
     const std::string lib_db = (tmp / "library.db").string();
     {
         sqlite3* db = nullptr;
@@ -458,12 +479,14 @@ void test_yun_bridge_readonly_offline_and_cognitive_controller() {
     ycfg.workspace_root = tmp.string();
     ycfg.yuncontext_library_db = lib_db;
     ycfg.yunusnotes_dir = (tmp / "notes").string();
-    ycfg.yunwiki_bin = "/nonexistent/yunwiki";
+    ycfg.yuncomponents_dir = (tmp / "yuncomp").string();
+    ycfg.yunwiki_bin = mock_wiki.string();
     CHECK(bridge.init(ycfg), "YunLiveBridge initializes cleanly offline");
     const auto st = bridge.status();
     CHECK(st.strictly_read_only, "YunLiveBridge is strictly read-only");
     CHECK(st.has_yuncontext_library && st.yuncontext_cards == 1, "Opened temp yuncontext library.db RO");
     CHECK(st.has_yunusnotes && st.yunusnotes_docs == 1, "Indexed temp yunusnotes offline");
+    CHECK(st.has_yuncomponents_live && st.has_yunwiki_cli, "Detected live yuncomponents + yunwiki CLI");
 
     // Verify FTS5 query sanitizer handles punctuation/quotes safely
     const std::string safe_q = YunLiveBridge::build_safe_fts5_query("what? \"avx2\": (parity) --test!");
@@ -475,6 +498,29 @@ void test_yun_bridge_readonly_offline_and_cognitive_controller() {
     opts.top_k = 4;
     const auto hits = bridge.search("AVX2 parity bounded builds", opts);
     CHECK(!hits.empty(), "Offline unified search returns hits from yuncontext card + yunusnotes");
+
+    // Verify unfiltered unified search also discovers live yuncomponents examples
+    const auto comp_hits = bridge.search("kalman smoother", opts);
+    bool found_comp = false;
+    for (const auto& ch : comp_hits) {
+        if (ch.source == YunSource::YUNCOMPONENTS_LIVE && ch.id == "kalman-filter") found_comp = true;
+    }
+    CHECK(found_comp, "Unfiltered offline unified search discovers live yuncomponents examples");
+
+    // Verify offline yunwiki CLI parses nested sections[] JSON and enforces YUN_RAG=off
+    UnifiedSearchOptions wopts = opts;
+    wopts.source_filter = static_cast<int>(YunSource::YUNWIKI_LIVE);
+    wopts.include_yunwiki_cli = true;
+    const auto wiki_hits = bridge.search("bloom filter", wopts);
+    CHECK(!wiki_hits.empty() && wiki_hits[0].source == YunSource::YUNWIKI_LIVE &&
+          wiki_hits[0].id == "bloom-filter#when-to-use" &&
+          wiki_hits[0].snippet.find("memory is tight") != std::string::npos,
+          "Offline yunwiki CLI parses nested sections[] JSON with YUN_RAG=off");
+    std::string wiki_body;
+    CHECK(bridge.read_item(YunSource::YUNWIKI_LIVE, "bloom-filter#when-to-use", wiki_body) &&
+          wiki_body.find("bloom-filter#when-to-use") != std::string::npos,
+          "Offline read_item retrieves yunwiki section via yunwiki get");
+
     std::string card_body;
     CHECK(bridge.read_item(YunSource::YUNCONTEXT_CARD, "card01", card_body) &&
           card_body.find("non-multiple-of-32") != std::string::npos,
