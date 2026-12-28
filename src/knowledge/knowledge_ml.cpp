@@ -751,7 +751,40 @@ IntentRouteResult QueryIntentRouter::route(std::string_view query,
             }
         }
     }
-    if (is_pure_greeting) {
+    // Output-format instructions often match unrelated articles. Only skip
+    // retrieval for a self-contained calculation with no other subject.
+    const auto arithmetic_only = [](std::string_view text) {
+        static constexpr const char* words[] = {
+            "what", "is", "calculate", "compute", "evaluate", "how", "much", "equals",
+            "plus", "minus", "times", "multiplied", "divided", "by", "and", "add",
+            "please", "give", "me", "the", "answer", "result", "with", "a", "as",
+            "in", "just", "only", "single", "digit", "digits", "number", "no", "explanation"
+        };
+        unsigned numbers = 0;
+        bool operation = false;
+        while (!text.empty()) {
+            if (text.front() >= '0' && text.front() <= '9') {
+                ++numbers;
+                const auto end = text.find_first_not_of("0123456789.");
+                if (end == text.npos) break;
+                text.remove_prefix(end);
+            } else if (text.front() >= 'a' && text.front() <= 'z') {
+                const auto end = text.find_first_not_of("abcdefghijklmnopqrstuvwxyz");
+                const auto word = text.substr(0, end);
+                if (std::find(std::begin(words), std::end(words), word) == std::end(words)) return false;
+                operation |= word == "plus" || word == "minus" || word == "times" ||
+                             word == "multiplied" || word == "divided" || word == "add";
+                if (end == text.npos) break;
+                text.remove_prefix(end);
+            } else {
+                if (std::string_view("+-*/%").find(text.front()) != text.npos) operation = true;
+                else if (std::string_view(" \t\n\r.,?!:()=").find(text.front()) == text.npos) return false;
+                text.remove_prefix(1);
+            }
+        }
+        return operation && numbers >= 2;
+    };
+    if (is_pure_greeting || (lower.find_first_of("0123456789") != lower.npos && arithmetic_only(lower))) {
         r.knowledge_conf = 0.05f;
         r.needs_knowledge = false;
         return r;

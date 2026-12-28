@@ -167,6 +167,15 @@ void test_real_archive_and_recall() {
     CHECK(body1 == body2, "repeat read identical");
     CHECK(lib.stats().cache_hits > hits_before, "LRU block cache hit on repeat read");
 
+    for (const auto* calculation : {"What is 2 plus 2? Answer with a single digit.",
+                                     "Calculate (12.5 * 4) - 3. Just the result."}) {
+        CHECK(!QueryIntentRouter::route(calculation, &lib.semantic_encoder()).needs_knowledge,
+              "Pure arithmetic should avoid injecting unrelated references");
+    }
+    CHECK(QueryIntentRouter::route("What is 2 + 2 in C++? Explain integer overflow.",
+                                   &lib.semantic_encoder()).needs_knowledge,
+          "A calculation inside a technical question still needs supporting context");
+
     // Context injection budget test
     std::vector<KnowledgeHit> inj_hits;
     const std::string ctx = lib.build_context_injection("BM25 ranking inverted index", 1800, 4, &inj_hits);
